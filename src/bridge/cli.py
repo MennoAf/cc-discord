@@ -4,10 +4,13 @@ import asyncio
 import json
 import logging
 import os
+import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -24,6 +27,17 @@ logger = logging.getLogger(__name__)
 
 # Token validation timeout in seconds (extracted as constant for test monkeypatching)
 _TOKEN_VALIDATION_TIMEOUT = 15
+
+# --- reset command configuration -------------------------------------------
+# launchd labels + plist dir for the daemon and its phantom zellij client.
+# Overridable via env so non-default installs still work; defaults match the
+# macOS LaunchAgents shipped in packaging/.
+_BRIDGE_LAUNCHD_LABEL = os.environ.get("BRIDGE_LAUNCHD_LABEL", "local.claude-discord-bridge")
+_PHANTOM_LAUNCHD_LABEL = os.environ.get("BRIDGE_PHANTOM_LAUNCHD_LABEL", "local.claude-discord-phantom")
+_LAUNCH_AGENTS_DIR = Path.home() / "Library" / "LaunchAgents"
+_STATE_DB = Path.home() / ".local" / "state" / "claude-discord-bridge" / "state.db"
+# How long `reset` waits for the daemon to reconnect to Discord after restart.
+_RESET_HEALTH_TIMEOUT = 30
 
 
 async def _validate_token_and_post_test(secrets: Secrets) -> bool:
@@ -443,6 +457,214 @@ def doctor() -> None:
     else:
         click.echo("Doctor: all checks passed. Bridge is ready.")
         sys.exit(0)
+
+
+def _bridge_url() -> str:
+    return os.environ.get("BRIDGE_URL", "http://127.0.0.1:8787")
+
+
+def _get_health(timeout: float = 2.0) -> dict | None:
+    """Return the daemon's /v1/health payload, or None if unreachable."""
+    try:
+        with urllib.request.urlopen(f"{_bridge_url()}/v1/health", timeout=timeout) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+    return None
+
+
+def _launchd_domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def _launchctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["launchctl", *args], capture_output=True, text=True, timeout=15)
+
+
+def _stop_service(label: str) -> None:
+    """Bring a launchd job down and keep it down. Tolerant if already absent."""
+    res = _launchctl("bootout", f"{_launchd_domain()}/{label}")
+    if res.returncode == 0:
+        click.echo(f"[ok] stopped {label}")
+    else:
+        # A non-zero rc here is almost always "not loaded" (rc 3/113), which is
+        # the state we want anyway. Real failures surface on the restart below.
+        click.echo(f"[ok] {label} already stopped")
+
+
+def _start_service(label: str) -> bool:
+    """Load a launchd job from its plist. Returns True on success."""
+    plist = _LAUNCH_AGENTS_DIR / f"{label}.plist"
+    if not plist.exists():
+        click.echo(f"[fail] {label} — plist not found at {plist}; cannot start", err=True)
+        return False
+    res = _launchctl("bootstrap", _launchd_domain(), str(plist))
+    if res.returncode == 0:
+        click.echo(f"[ok] started {label}")
+        return True
+    # Already loaded (race / partial bootout)? Force a kill-restart instead.
+    ks = _launchctl("kickstart", "-k", f"{_launchd_domain()}/{label}")
+    if ks.returncode == 0:
+        click.echo(f"[ok] restarted {label}")
+        return True
+    err = res.stderr.strip() or ks.stderr.strip() or "unknown error"
+    click.echo(f"[fail] {label} — start failed: {err}", err=True)
+    return False
+
+
+def _teardown_zellij_session() -> None:
+    """Kill + delete the bridge's zellij session, reaping any Claude panes inside."""
+    subprocess.run(
+        ["zellij", "kill-session", ZELLIJ_SESSION_NAME],
+        capture_output=True, text=True, timeout=10,
+    )
+    res = subprocess.run(
+        ["zellij", "delete-session", ZELLIJ_SESSION_NAME, "--force"],
+        capture_output=True, text=True, timeout=10,
+    )
+    if "successfully deleted" in (res.stdout + res.stderr) or res.returncode == 0:
+        click.echo(f"[ok] cleared zellij session `{ZELLIJ_SESSION_NAME}`")
+    else:
+        # Most common reason for a non-zero rc: the session didn't exist.
+        click.echo(f"[ok] zellij session `{ZELLIJ_SESSION_NAME}` already clear")
+
+
+def _clean_state_db() -> None:
+    """Back up state.db, then clear stale tasks/sessions. Pins are preserved.
+
+    This is the heart of the fix: on restart the daemon re-adopts any 'running'
+    task whose zellij pane still exists — even if the Claude process inside that
+    pane has died — and relays Discord messages into the dead pane. Clearing the
+    rows forces a fresh, properly-bound spawn on the next message.
+    """
+    if not _STATE_DB.exists():
+        click.echo(f"[warn] state db not found at {_STATE_DB}; skipping DB clean", err=True)
+        return
+
+    backup = _STATE_DB.with_name(f"state.db.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+    shutil.copy2(_STATE_DB, backup)
+    click.echo(f"[ok] backed up state db → {backup.name}")
+
+    conn = sqlite3.connect(_STATE_DB)
+    conn.isolation_level = None  # autocommit — required for VACUUM
+    try:
+        tasks = conn.execute("DELETE FROM tasks").rowcount
+        sessions = conn.execute("DELETE FROM sessions").rowcount
+        pins = conn.execute("SELECT COUNT(*) FROM pins").fetchone()[0]
+        conn.execute("VACUUM")
+    finally:
+        conn.close()
+    click.echo(
+        f"[ok] cleared {tasks} task row(s), {sessions} session row(s); "
+        f"{pins} pin(s) preserved"
+    )
+
+    # Keep only the 10 most recent backups.
+    backups = sorted(_STATE_DB.parent.glob("state.db.bak-*"))
+    for old in backups[:-10]:
+        old.unlink(missing_ok=True)
+
+
+@cli.command()
+@click.option("--yes", "-y", is_flag=True, help="Skip the confirmation prompt.")
+@click.option(
+    "--keep-db",
+    is_flag=True,
+    help="Don't clear stale task/session rows (process + session restart only).",
+)
+def reset(yes: bool, keep_db: bool) -> None:
+    """Hard-reboot the bridge: stop daemon + phantom, tear down the zellij session
+    and stale task state, then restart clean.
+
+    Use this when Discord messages stop getting responses. The usual cause is a
+    daemon restart re-adopting panes whose Claude process has since died, so
+    messages get typed into dead panes. Restarting the daemon alone doesn't fix
+    it — the long-lived zellij session (held open by the phantom) preserves the
+    dead panes across the restart. This command clears the session too, so the
+    next message spawns a fresh, properly-bound Claude session.
+
+    Pins (channel → project mappings) are always preserved; the state DB is
+    backed up before any rows are cleared.
+    """
+    # Safety: never tear down the session we're running inside.
+    if os.environ.get("ZELLIJ_SESSION_NAME") == ZELLIJ_SESSION_NAME:
+        click.echo(
+            f"[fail] Refusing to reset from inside the `{ZELLIJ_SESSION_NAME}` "
+            "zellij session it would tear down. Run this from a normal terminal.",
+            err=True,
+        )
+        sys.exit(1)
+
+    if sys.platform != "darwin":
+        click.echo(
+            "[fail] `reset` currently supports macOS (launchd) only. "
+            "On Linux, restart the systemd units manually.",
+            err=True,
+        )
+        sys.exit(1)
+
+    if not yes:
+        click.echo("This will:")
+        click.echo(f"  - stop the daemon and phantom ({_BRIDGE_LAUNCHD_LABEL}, {_PHANTOM_LAUNCHD_LABEL})")
+        click.echo(f"  - kill the `{ZELLIJ_SESSION_NAME}` zellij session and any Claude sessions inside it")
+        if not keep_db:
+            click.echo("  - clear stale task/session rows from the state DB (pins preserved; backup taken)")
+        click.echo("  - restart the daemon and phantom")
+        click.echo()
+        if not click.confirm("Proceed?"):
+            click.echo("Aborted.")
+            sys.exit(1)
+
+    click.echo()
+    click.echo("== stopping services ==")
+    _stop_service(_BRIDGE_LAUNCHD_LABEL)
+    _stop_service(_PHANTOM_LAUNCHD_LABEL)
+    time.sleep(1)
+
+    click.echo("== clearing zellij session ==")
+    _teardown_zellij_session()
+
+    if not keep_db:
+        click.echo("== cleaning state DB ==")
+        _clean_state_db()
+
+    click.echo("== restarting services ==")
+    started = _start_service(_BRIDGE_LAUNCHD_LABEL)
+    connected = False
+    if started:
+        click.echo(f"   waiting up to {_RESET_HEALTH_TIMEOUT}s for the Discord gateway…")
+        deadline = time.time() + _RESET_HEALTH_TIMEOUT
+        while time.time() < deadline:
+            health = _get_health()
+            if health and health.get("bot_connected") is True:
+                connected = True
+                break
+            time.sleep(1)
+        if connected:
+            click.echo("[ok] daemon healthy — bot_connected: true")
+        else:
+            click.echo(
+                f"[warn] daemon did not report bot_connected within {_RESET_HEALTH_TIMEOUT}s",
+                err=True,
+            )
+    # Phantom re-attaches once the daemon has recreated the session; KeepAlive +
+    # ThrottleInterval means it retries on its own, but start it explicitly.
+    _start_service(_PHANTOM_LAUNCHD_LABEL)
+
+    click.echo()
+    if connected:
+        click.echo(
+            "Reset complete. Bridge is up and connected — send a message in any "
+            "pinned channel to spawn a fresh session."
+        )
+        sys.exit(0)
+    click.echo(
+        "Reset finished, but the daemon isn't reporting a healthy connection yet. "
+        "Run `claude-discord-bridge doctor` in a few seconds.",
+        err=True,
+    )
+    sys.exit(1)
 
 
 def main() -> None:
