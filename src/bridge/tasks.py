@@ -699,6 +699,13 @@ class TaskRegistry:
         # acquires first spawns, the second re-checks under the lock and
         # routes to the now-bound task.
         self._pin_spawn_locks: dict[int, asyncio.Lock] = {}
+        # Watchdog bookkeeping (in-memory only). `_last_hook_event` records the
+        # most recent hook event name per task so sweep_liveness can tell a
+        # task that's wedged mid-turn from one that's merely idle (last event
+        # was Stop). `_hang_notified` dedupes the one-shot "stuck" notice; an
+        # entry is cleared the moment that task produces another hook event.
+        self._last_hook_event: dict[str, str] = {}
+        self._hang_notified: set[str] = set()
 
     def bind_bot(self, bot: "Bot") -> None:
         """Attach the Bot instance after construction. Called once by
@@ -891,6 +898,133 @@ class TaskRegistry:
         except Exception:
             logger.exception("_is_pane_alive failed for pane %s", pane_id)
             return False
+
+    # Hook events that mean Claude is mid-turn (more activity should follow).
+    # If the last event was one of these and the task then goes silent past the
+    # watchdog threshold, it's wedged — not idle. Stop/SessionEnd are clean
+    # turn boundaries (idle, waiting for the user) and Notification means Claude
+    # is blocking on a Discord-side answer/approval — none of those are hangs.
+    _ACTIVE_HOOK_EVENTS = frozenset({
+        "PreToolUse", "PostToolUse", "PostToolUseFailure",
+        "UserPromptSubmit", "SessionStart", "PreCompact", "SubagentStop",
+    })
+
+    async def _mark_crashed(
+        self, task: Task, notice: str, *, archive: bool = False
+    ) -> None:
+        """Flip a task to 'crashed', post `notice` to its thread, and run the
+        same teardown as kill_task minus the pane close (the pane is already
+        gone or wedged). Idempotent: no-op if the task isn't running/spawning.
+
+        archive=False (default) leaves the thread open so the user can /restart
+        or — on a pinned channel — have their next message auto-spawn a fresh
+        session. Best-effort on the Discord post; bookkeeping runs regardless.
+        """
+        if task.status not in {"running", "spawning"}:
+            return
+        task.status = "crashed"
+        task.last_activity = int(time.time())
+        await self._persist(task)
+        try:
+            await self._bot.post(notice, thread_id=task.thread_id)
+        except Exception:
+            logger.exception("failed to post crash notice for task %s", task.task_id)
+        if archive:
+            await self._archive_thread(task.thread_id)
+        self._by_thread_id.pop(task.thread_id, None)
+        if task.current_claude_session_id is not None:
+            self._by_session_id.pop(task.current_claude_session_id, None)
+        await self._stop_typing(task.task_id)
+        self._aggregators.pop(task.task_id, None)
+        self._rolling_indicators.pop(task.task_id, None)
+        handler_task = self._tui_handler_tasks.pop(task.task_id, None)
+        if handler_task is not None and not handler_task.done():
+            handler_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await handler_task
+        self._streamer_locks.pop(task.task_id, None)
+        self._last_hook_event.pop(task.task_id, None)
+        self._hang_notified.discard(task.task_id)
+        _cleanup_task_artifacts(task.task_id)
+
+    async def sweep_liveness(self, *, hang_after_secs: int = 180) -> None:
+        """One watchdog pass over running tasks. Best-effort; never raises.
+
+        For each running task with a pane:
+        - pane gone → mark crashed + 💥 notice (the proactive version of the
+          boot-time reconcile; catches a Claude that exited/crashed without a
+          SessionEnd hook firing).
+        - pane alive but silent past `hang_after_secs` after a mid-turn event,
+          and not currently awaiting a Discord answer → post a one-shot "stuck"
+          notice. This is the safety net for the AskUserQuestion submit hang
+          (the tool never returns, so no hook fires and the relay stays silent).
+        """
+        now = int(time.time())
+        running = [t for t in self._by_task_id.values() if t.status == "running"]
+        for task in running:
+            pane_id = task.zellij_pane_id
+            if not pane_id:
+                continue
+            if await self._pane_confirmed_dead(pane_id):
+                logger.info(
+                    "sweep_liveness: task %s pane gone → crashed", task.task_id[:8]
+                )
+                await self._mark_crashed(
+                    task,
+                    "💥 This session's Claude has exited or crashed — its pane is "
+                    "gone. `/restart` to resume (context saved), or just send a "
+                    "message to start fresh.",
+                )
+                continue
+            # Hung-but-alive heuristic (mode 2).
+            if task.task_id in self._hang_notified:
+                continue
+            if now - task.last_activity < hang_after_secs:
+                continue
+            last_event = self._last_hook_event.get(task.task_id)
+            if last_event not in self._ACTIVE_HOOK_EVENTS:
+                continue  # idle after Stop, or waiting on an approval — not a hang
+            # Don't flag a task that's legitimately blocked waiting for the user
+            # to answer a question/approval in Discord (its handler is still
+            # running inside request_tui_answer).
+            ht = self._tui_handler_tasks.get(task.task_id)
+            if ht is not None and not ht.done():
+                continue
+            idle = now - task.last_activity
+            logger.info(
+                "sweep_liveness: task %s wedged (last_event=%s, idle=%ds) → notice",
+                task.task_id[:8], last_event, idle,
+            )
+            self._hang_notified.add(task.task_id)
+            try:
+                await self._bot.post(
+                    f"⏳ No response for ~{idle // 60} min after Claude was "
+                    f"mid-task (`{last_event}`). It may be wedged — `/restart` to "
+                    "resume, or `/kill` to stop.",
+                    thread_id=task.thread_id,
+                )
+            except Exception:
+                logger.exception(
+                    "sweep_liveness: failed to post stuck notice for %s", task.task_id
+                )
+
+    async def _pane_confirmed_dead(self, pane_id: str) -> bool:
+        """True ONLY when we can positively confirm the pane is gone or exited.
+
+        Distinct from `_is_pane_alive`, which returns False on a *query error*
+        too. Tearing a task down is destructive, so it must require certainty:
+        on any error reaching zellij we return False (uncertain → leave the
+        task alone; the write path surfaces real failures). Returns True only
+        when a successful `list_panes` shows the pane absent or `exited`.
+        """
+        try:
+            panes = await self._zellij.list_panes()
+        except Exception:
+            return False
+        for pane in panes:
+            if pane.get("id") == pane_id:
+                return bool(pane.get("exited", False))
+        return True  # query succeeded and the pane isn't in it → gone
 
     async def _mark_stopped(self, task: Task) -> None:
         """Mark a task as stopped and archive its thread."""
@@ -1163,6 +1297,23 @@ class TaskRegistry:
             # task is stopped/crashed — silent ignore per AC3.6 spirit
             return True
 
+        # B — safe-relay guard: never type into a dead pane. If Claude exited
+        # or crashed without a SessionEnd hook firing, the in-memory status is
+        # still "running" but the pane is gone. Only act on a *confirmed* dead
+        # pane (a transient zellij error must not tear a healthy task down).
+        if await self._pane_confirmed_dead(task.zellij_pane_id):
+            logger.info(
+                "relay: pane for task %s is gone → crashed (safe-relay guard)",
+                task.task_id[:8],
+            )
+            await self._mark_crashed(
+                task,
+                "💥 Couldn't deliver that — this session's Claude has exited. "
+                "`/restart` to resume (context saved), or send again to start "
+                "a fresh session.",
+            )
+            return True
+
         text = (msg.content or "").rstrip()
         attachment_paths: list[Path] = []
         if msg.attachments:
@@ -1385,6 +1536,14 @@ class TaskRegistry:
             (session_id[:8] + "…") if session_id else "<missing>",
             bound,
         )
+        # Record the latest event for the watchdog and clear any stale "stuck"
+        # flag — a fresh event means this task is making progress again.
+        if session_id:
+            _evt_task = self.get_by_session_id(session_id)
+            if _evt_task is not None:
+                self._last_hook_event[_evt_task.task_id] = hook_event_name
+                self._hang_notified.discard(_evt_task.task_id)
+
         handler_name = self._HANDLERS.get(hook_event_name)
         if handler_name is None:
             logger.info(f"Unknown hook event: {hook_event_name}")
@@ -2725,6 +2884,92 @@ class TaskRegistry:
                 logger.exception(
                     "failed to send final submit Enter for task %s", task.task_id
                 )
+            # Confirm the submit actually registered. Always dumps the pane for
+            # diagnosis; under BRIDGE_ASKQ_CLOSED_LOOP it also retries Enter and
+            # surfaces a recovery notice if the modal never closed.
+            await self._confirm_ask_submit(task, questions)
+
+    # When set (BRIDGE_ASKQ_CLOSED_LOOP=1), _confirm_ask_submit actively retries
+    # the submit Enter and posts a recovery notice if the AskUserQuestion modal
+    # doesn't close. Default off: the open-loop choreography is unchanged and we
+    # only *log* the post-submit pane state (so a stuck submit is diagnosable)
+    # until the sentinel logic is verified against the live TUI. Read once at
+    # import — toggling requires a daemon restart.
+    _ASKQ_CLOSED_LOOP = os.environ.get("BRIDGE_ASKQ_CLOSED_LOOP", "") == "1"
+
+    @staticmethod
+    def _askq_sentinels(questions: list[dict]) -> list[str]:
+        """Distinctive substrings that, if still on the viewport after the
+        submit Enter, indicate the AskUserQuestion modal didn't close. Uses a
+        trimmed slice of each question (long enough to be distinctive, short
+        enough to survive the TUI's line-wrapping)."""
+        out: list[str] = []
+        for q in questions:
+            qt = (q.get("question") or "").strip()
+            if len(qt) >= 12:
+                out.append(qt[:40])
+        return out
+
+    async def _confirm_ask_submit(self, task: Task, questions: list[dict]) -> None:
+        """Post-submit confirmation for AskUserQuestion.
+
+        Always (read-only): wait briefly, dump the pane, and log whether the
+        question text is still visible — this makes a stuck submit screen (the
+        observed hang) fully diagnosable without changing behaviour.
+
+        Closed-loop (BRIDGE_ASKQ_CLOSED_LOOP=1 only): if the modal still looks
+        open, retry Enter up to 3× and, if it stays open, post a recovery
+        notice instead of leaving the user with a silent hang.
+        """
+        if not task.zellij_pane_id:
+            return
+        await asyncio.sleep(1.5)
+        sentinels = self._askq_sentinels(questions)
+        try:
+            dump = await self._zellij.dump_pane(task.zellij_pane_id)
+        except Exception:
+            logger.exception("askq submit: dump_pane failed for task %s", task.task_id)
+            dump = None
+        still_open = bool(dump) and any(s in dump for s in sentinels)
+        logger.info(
+            "askq submit: task=%s still_open=%s closed_loop=%s dump_tail=%r",
+            task.task_id[:8], still_open, self._ASKQ_CLOSED_LOOP,
+            (dump or "")[-400:],
+        )
+        if not self._ASKQ_CLOSED_LOOP or not still_open:
+            return
+        for attempt in (1, 2, 3):
+            logger.info(
+                "askq submit: modal still open, retry Enter #%d for task %s",
+                attempt, task.task_id[:8],
+            )
+            try:
+                await self._zellij.send_keys(task.zellij_pane_id, 13)
+            except Exception:
+                logger.exception("askq submit: retry Enter failed task %s", task.task_id)
+                break
+            await asyncio.sleep(1.0)
+            try:
+                dump = await self._zellij.dump_pane(task.zellij_pane_id)
+            except Exception:
+                dump = None
+            still_open = bool(dump) and any(s in dump for s in sentinels)
+            if not still_open:
+                logger.info(
+                    "askq submit: modal closed after retry #%d task %s",
+                    attempt, task.task_id[:8],
+                )
+                return
+        try:
+            await self._bot.post(
+                "⚠ Your answers may not have submitted — Claude's prompt still "
+                "looks open. `/restart` if it stays unresponsive.",
+                thread_id=task.thread_id,
+            )
+        except Exception:
+            logger.exception(
+                "askq submit: failed to post recovery notice task %s", task.task_id
+            )
 
     async def _handle_exit_plan_mode(self, task: Task, pending: dict) -> None:
         """Handle ExitPlanMode prompt: post plan to Discord with approve/reject reactions."""

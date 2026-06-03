@@ -128,6 +128,7 @@ class FakeZellij:
     _write_calls: list[dict] = field(default_factory=list)
     _close_calls: list[dict] = field(default_factory=list)
     _send_keys_calls: list[dict] = field(default_factory=list)
+    _dump_calls: list[dict] = field(default_factory=list)
 
     async def spawn_task(
         self, cwd: str, pane_name: str, layout_path: str
@@ -155,3 +156,8 @@ class FakeZellij:
     async def list_panes(self) -> list[dict]:
         """Fake list_panes."""
         return []
+
+    async def dump_pane(self, pane_id: str, *, lines: int = 40) -> str | None:
+        """Fake dump_pane: record the call, return None (no viewport)."""
+        self._dump_calls.append({"pane_id": pane_id, "lines": lines})
+        return None

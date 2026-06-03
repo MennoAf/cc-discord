@@ -3822,3 +3822,202 @@ async def test_update_task_list_state_merges_taskcreate_and_taskupdate(in_memory
     assert list(task.task_list_state.keys()) == ["1"]
     assert task.task_list_state["1"]["status"] == "completed"
     assert task.task_list_state["1"]["subject"] == "Phase 1: Context Gathering"
+
+
+@pytest.mark.asyncio
+class TestSafeRelayGuard:
+    """B — maybe_route_message must never type into a confirmed-dead pane,
+    and must NOT tear a task down when the liveness check is merely uncertain."""
+
+    async def test_relay_into_dead_pane_marks_crashed_and_skips_write(
+        self, fake_bot, fake_zellij, in_memory_db, monkeypatch
+    ) -> None:
+        task_id, thread_id, pane_id = "task-dead", 8100, "pane_dead"
+        now = int(__import__("time").time())
+        await upsert_task(
+            in_memory_db, task_id, thread_id, "/tmp", "running",
+            zellij_pane_id=pane_id, current_claude_session_id="sess-d",
+            current_transcript_path=None, now=now,
+        )
+        registry = TaskRegistry(in_memory_db, fake_bot, fake_zellij)
+        await registry.load_from_db()
+
+        async def empty_panes():
+            return []  # pane positively absent → confirmed dead
+
+        writes: list[tuple] = []
+
+        async def rec_write(pid, text):
+            writes.append((pid, text))
+
+        monkeypatch.setattr(fake_zellij, "list_panes", empty_panes)
+        monkeypatch.setattr(fake_zellij, "write_to_pane", rec_write)
+
+        msg = FakeMsgLike(channel=FakeChannel(id=thread_id), content="are you there")
+        result = await registry.maybe_route_message(msg)
+
+        assert result is True
+        assert writes == []  # never typed into the corpse
+        assert registry.get_by_task_id(task_id).status == "crashed"
+        posts = fake_bot.get_post_calls()
+        assert len(posts) == 1
+        assert "exited" in posts[0]["content"]
+
+    async def test_relay_when_pane_check_errors_still_writes(
+        self, fake_bot, fake_zellij, in_memory_db, monkeypatch
+    ) -> None:
+        # fake_zellij._run returns empty → list_panes raises → _pane_confirmed_dead
+        # is False (uncertain) → must still attempt the write, task stays running.
+        task_id, thread_id, pane_id = "task-unc", 8200, "pane_unc"
+        now = int(__import__("time").time())
+        await upsert_task(
+            in_memory_db, task_id, thread_id, "/tmp", "running",
+            zellij_pane_id=pane_id, current_claude_session_id="sess-u",
+            current_transcript_path=None, now=now,
+        )
+        registry = TaskRegistry(in_memory_db, fake_bot, fake_zellij)
+        await registry.load_from_db()
+
+        writes: list[tuple] = []
+
+        async def rec_write(pid, text):
+            writes.append((pid, text))
+
+        monkeypatch.setattr(fake_zellij, "write_to_pane", rec_write)
+
+        msg = FakeMsgLike(channel=FakeChannel(id=thread_id), content="hi")
+        result = await registry.maybe_route_message(msg)
+
+        assert result is True
+        assert writes == [(pane_id, "hi\n")]
+        assert registry.get_by_task_id(task_id).status == "running"
+
+
+@pytest.mark.asyncio
+class TestLivenessWatchdog:
+    """A — sweep_liveness: proactive crash detection + hung-but-alive notice."""
+
+    async def _make_running(
+        self, db, registry, *, task_id, thread_id, pane_id, age_secs
+    ):
+        now = int(__import__("time").time())
+        await upsert_task(
+            db, task_id, thread_id, "/tmp", "running",
+            zellij_pane_id=pane_id, current_claude_session_id=f"s-{task_id}",
+            current_transcript_path=None, now=now - age_secs,
+        )
+        await registry.load_from_db()
+        return registry.get_by_task_id(task_id)
+
+    async def test_pane_gone_marks_crashed(
+        self, fake_bot, fake_zellij, in_memory_db, monkeypatch
+    ) -> None:
+        registry = TaskRegistry(in_memory_db, fake_bot, fake_zellij)
+        await self._make_running(
+            in_memory_db, registry, task_id="t-gone", thread_id=8300,
+            pane_id="p-gone", age_secs=5,
+        )
+
+        async def empty_panes():
+            return []
+
+        monkeypatch.setattr(fake_zellij, "list_panes", empty_panes)
+        await registry.sweep_liveness()
+
+        assert registry.get_by_task_id("t-gone").status == "crashed"
+        posts = fake_bot.get_post_calls()
+        assert len(posts) == 1
+        assert "crashed" in posts[0]["content"] or "exited" in posts[0]["content"]
+
+    async def test_hung_mid_turn_posts_notice(
+        self, fake_bot, fake_zellij, in_memory_db, monkeypatch
+    ) -> None:
+        registry = TaskRegistry(in_memory_db, fake_bot, fake_zellij)
+        await self._make_running(
+            in_memory_db, registry, task_id="t-hung", thread_id=8400,
+            pane_id="p-hung", age_secs=300,
+        )
+
+        async def alive_panes():
+            return [{"id": "p-hung", "exited": False}]
+
+        monkeypatch.setattr(fake_zellij, "list_panes", alive_panes)
+        registry._last_hook_event["t-hung"] = "PreToolUse"
+
+        await registry.sweep_liveness(hang_after_secs=180)
+
+        assert registry.get_by_task_id("t-hung").status == "running"
+        assert "t-hung" in registry._hang_notified
+        posts = fake_bot.get_post_calls()
+        assert len(posts) == 1
+        assert "No response" in posts[0]["content"]
+
+    async def test_idle_after_stop_is_not_flagged(
+        self, fake_bot, fake_zellij, in_memory_db, monkeypatch
+    ) -> None:
+        registry = TaskRegistry(in_memory_db, fake_bot, fake_zellij)
+        await self._make_running(
+            in_memory_db, registry, task_id="t-idle", thread_id=8500,
+            pane_id="p-idle", age_secs=300,
+        )
+
+        async def alive_panes():
+            return [{"id": "p-idle", "exited": False}]
+
+        monkeypatch.setattr(fake_zellij, "list_panes", alive_panes)
+        registry._last_hook_event["t-idle"] = "Stop"  # idle, waiting for user
+
+        await registry.sweep_liveness(hang_after_secs=180)
+
+        assert fake_bot.get_post_calls() == []
+        assert "t-idle" not in registry._hang_notified
+
+    async def test_awaiting_user_answer_is_not_flagged(
+        self, fake_bot, fake_zellij, in_memory_db, monkeypatch
+    ) -> None:
+        registry = TaskRegistry(in_memory_db, fake_bot, fake_zellij)
+        await self._make_running(
+            in_memory_db, registry, task_id="t-wait", thread_id=8600,
+            pane_id="p-wait", age_secs=300,
+        )
+
+        async def alive_panes():
+            return [{"id": "p-wait", "exited": False}]
+
+        monkeypatch.setattr(fake_zellij, "list_panes", alive_panes)
+        registry._last_hook_event["t-wait"] = "PreToolUse"
+        # A live handler task = the user simply hasn't answered the prompt yet.
+        pending = asyncio.create_task(asyncio.sleep(30))
+        registry._tui_handler_tasks["t-wait"] = pending
+        try:
+            await registry.sweep_liveness(hang_after_secs=180)
+            assert fake_bot.get_post_calls() == []
+            assert "t-wait" not in registry._hang_notified
+        finally:
+            pending.cancel()
+
+    async def test_hang_notice_is_one_shot_then_clears_on_new_event(
+        self, fake_bot, fake_zellij, in_memory_db, monkeypatch
+    ) -> None:
+        registry = TaskRegistry(in_memory_db, fake_bot, fake_zellij)
+        await self._make_running(
+            in_memory_db, registry, task_id="t-once", thread_id=8700,
+            pane_id="p-once", age_secs=300,
+        )
+
+        async def alive_panes():
+            return [{"id": "p-once", "exited": False}]
+
+        monkeypatch.setattr(fake_zellij, "list_panes", alive_panes)
+        registry._last_hook_event["t-once"] = "PreToolUse"
+
+        await registry.sweep_liveness(hang_after_secs=180)
+        await registry.sweep_liveness(hang_after_secs=180)
+        assert len(fake_bot.get_post_calls()) == 1  # deduped
+
+        # A fresh hook event for this session clears the flag (progress resumed).
+        await registry.handle_event(
+            "PostToolUse", {"session_id": "s-t-once", "tool_name": "Bash"}
+        )
+        assert "t-once" not in registry._hang_notified
+        assert registry._last_hook_event["t-once"] == "PostToolUse"

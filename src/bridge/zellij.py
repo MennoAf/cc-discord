@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import subprocess
+import tempfile
 
 logger = logging.getLogger(__name__)
 
@@ -287,6 +288,59 @@ class ZellijManager:
             if rc != 0:
                 raise ZellijError(f"go-to-tab-name {pane_id!r} failed: {stderr}")
             await self._action_write_bytes(*byte_vals)
+
+    async def dump_pane(self, pane_id: str, *, lines: int = 40) -> str | None:
+        """Return the last `lines` of the visible viewport of the task tab
+        named `pane_id`, or None on any failure.
+
+        Focuses the tab (same `go-to-tab-name` path used by every write) and
+        dumps the focused pane to a temp file via `action dump-screen`, then
+        reads it back. Read-only with respect to the TUI — used to confirm an
+        interactive prompt actually advanced/closed after we sent keystrokes.
+
+        Requires zellij ≥ 0.44 (`dump-screen`). Never raises: any error maps
+        to None so callers can degrade gracefully.
+        """
+        async with self._session_lock:
+            rc, _, stderr = await self._run_unlocked(
+                self._executable, "--session", SESSION_NAME,
+                "action", "go-to-tab-name", pane_id, timeout=3.0,
+            )
+            if rc != 0:
+                logger.info(
+                    "dump_pane: go-to-tab-name %r failed: %s",
+                    pane_id, stderr.strip()[:120],
+                )
+                return None
+            tmp = tempfile.NamedTemporaryFile(
+                prefix="cc-dump-", suffix=".txt", delete=False
+            )
+            path = tmp.name
+            tmp.close()
+            try:
+                rc, _, stderr = await self._run_unlocked(
+                    self._executable, "--session", SESSION_NAME,
+                    "action", "dump-screen", "--path", path, timeout=5.0,
+                )
+                if rc != 0:
+                    logger.info(
+                        "dump_pane: dump-screen failed: %s", stderr.strip()[:120]
+                    )
+                    return None
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        content = fh.read()
+                except OSError as e:
+                    logger.info("dump_pane: read failed: %s", e)
+                    return None
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        if lines > 0:
+            content = "\n".join(content.splitlines()[-lines:])
+        return content
 
     async def close_pane(self, pane_id: str) -> None:
         """Close the task tab named `pane_id`. Best-effort: idempotent on

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import signal
 import time
 from datetime import datetime, timezone
@@ -553,6 +554,25 @@ async def serve(secrets: Secrets, *, host: str = "127.0.0.1", port: int = 8787) 
         _attachment_sweep_loop(), name="attachment-sweep"
     )
 
+    # Liveness watchdog: periodically reconcile running tasks against their
+    # panes (catch a Claude that died without a SessionEnd hook) and flag
+    # sessions that have gone silent mid-turn (e.g. an AskUserQuestion submit
+    # that never registered). Intervals/threshold overridable via env.
+    _watchdog_interval = int(os.environ.get("BRIDGE_WATCHDOG_INTERVAL_SECS", "30"))
+    _hang_after = int(os.environ.get("BRIDGE_HANG_NOTICE_SECS", "180"))
+
+    async def _watchdog_loop() -> None:
+        while True:
+            try:
+                await asyncio.sleep(_watchdog_interval)
+                await task_registry.sweep_liveness(hang_after_secs=_hang_after)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("liveness watchdog pass failed")
+
+    watchdog_task = asyncio.create_task(_watchdog_loop(), name="liveness-watchdog")
+
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -562,8 +582,11 @@ async def serve(secrets: Secrets, *, host: str = "127.0.0.1", port: int = 8787) 
         await stop.wait()
     finally:
         sweep_task.cancel()
+        watchdog_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await sweep_task
+        with contextlib.suppress(asyncio.CancelledError):
+            await watchdog_task
         await bot.close()
         await runner.cleanup()
         await state.close_db(conn)
