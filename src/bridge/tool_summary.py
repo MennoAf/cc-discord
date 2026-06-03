@@ -16,7 +16,10 @@ _EMOJI_OTHER = "•"
 
 def is_failure(tool_response: dict[str, Any] | None, tool_name: str) -> bool:
     """Detect failure across common tool_response shapes."""
-    if not tool_response:
+    # tool_response comes straight from the PostToolUse hook payload, where some
+    # tools report their result as a bare string rather than a dict. A non-dict
+    # carries no failure signal we can read, so treat it as success.
+    if not isinstance(tool_response, dict):
         return False
     if tool_response.get("is_error") is True:
         return True
@@ -34,6 +37,13 @@ def is_failure(tool_response: dict[str, Any] | None, tool_name: str) -> bool:
 
 def summarize(tool_name: str, tool_input: dict, tool_response: dict | None) -> str:
     """Return a one-line summary string. Length-bounded ~150 chars."""
+    # Hook payloads aren't shape-guaranteed: tool_input/tool_response can arrive
+    # as bare strings for some tools. Coerce non-dicts away so every .get() below
+    # (and is_failure) is safe.
+    if not isinstance(tool_input, dict):
+        tool_input = {}
+    if not isinstance(tool_response, dict):
+        tool_response = None
     failed = is_failure(tool_response, tool_name)
 
     if tool_name == "Bash":

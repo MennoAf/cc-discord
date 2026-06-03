@@ -196,3 +196,17 @@ class TestToolSummary:
         result = _truncate("hello\nworld", 20)
         assert "\n" not in result
         assert "hello world" in result
+
+    async def test_string_tool_response_does_not_crash(self) -> None:
+        """Some tools report their PostToolUse result as a bare string, not a
+        dict. is_failure/summarize must tolerate that instead of raising
+        AttributeError: 'str' object has no attribute 'get'."""
+        assert is_failure("a string result", "Bash") is False
+        result = summarize("Bash", {"command": "ls"}, "a string result")
+        assert "ls" in result
+        assert "✓" in result  # no failure signal readable from a string
+
+    async def test_string_tool_input_does_not_crash(self) -> None:
+        """tool_input can likewise arrive as a non-dict; summarize coerces it."""
+        result = summarize("Read", "not a dict", None)
+        assert "Read" in result
