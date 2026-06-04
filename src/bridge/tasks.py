@@ -2759,6 +2759,7 @@ class TaskRegistry:
             "ask_question: dispatching %d question(s) for task %s",
             total, task.task_id[:8],
         )
+        await self._askq_debug_dump(task, "modal-initial")
         for idx, q in enumerate(questions, start=1):
             options = [opt.get("label", "") for opt in (q.get("options") or [])]
             if not options:
@@ -2824,30 +2825,51 @@ class TaskRegistry:
                 # answer is list[int] of 0-based selected indices.
                 if not isinstance(answer, list):
                     return
-                # Type each toggle digit (TUI hot-keys), then Tab to advance.
-                key_bytes: list[int] = []
+                # Multi-select checkboxes: in the v2.1.x TUI a batched run of
+                # number keys did NOT toggle them (question silently dropped).
+                # Attempt: jump the cursor to each option with its digit, then
+                # press Space to toggle the focused checkbox — each as a discrete
+                # write with a short settle, and dump the pane after every key so
+                # we can see exactly what registered. Finally Tab advances to the
+                # next tab (multi-select does NOT auto-advance like single-select).
                 for sel in answer:
-                    key_bytes.append(ord(str(sel + 1)))
-                key_bytes.append(9)  # Tab
+                    opt = sel + 1
+                    try:
+                        await self._zellij.send_keys(task.zellij_pane_id, ord(str(opt)))
+                        await asyncio.sleep(0.2)
+                        await self._askq_debug_dump(task, f"multi-Q{idx}-opt{opt}-after-digit")
+                        await self._zellij.send_keys(task.zellij_pane_id, 32)  # Space
+                        await asyncio.sleep(0.2)
+                        await self._askq_debug_dump(task, f"multi-Q{idx}-opt{opt}-after-space")
+                    except Exception:
+                        logger.exception(
+                            "failed to type multi-select keys for task %s", task.task_id
+                        )
                 try:
-                    await self._zellij.send_keys(task.zellij_pane_id, *key_bytes)
+                    await self._zellij.send_keys(task.zellij_pane_id, 9)  # Tab → next tab
                 except Exception:
                     logger.exception(
-                        "failed to type multi-select keys for task %s", task.task_id
+                        "failed to Tab-advance multi-select for task %s", task.task_id
                     )
             else:
-                # Single-select: digit selects the option, Tab advances to
-                # the next question (or the Submit button on the last one).
-                # We do NOT use Enter to advance — Enter submits the whole
-                # form, which by the last question races the final-submit
-                # Enter and captured the wrong selection.
+                # Single-select: send ONLY the option digit, no Tab.
+                #
+                # In the Claude Code v2.1.x AskUserQuestion TUI the questions are
+                # a tabbed form (←  ☐ Q1  ☐ Q2  ✔ Submit  →). Picking an option on
+                # a single-select tab BOTH selects it AND auto-advances to the
+                # next tab. The old code also sent a Tab, so each single-select
+                # answer advanced *twice* and silently skipped the following
+                # question (observed: a 3-question prompt returned only 2 answers,
+                # the middle one dropped). Letting the auto-advance do the
+                # navigation keeps the bridge's per-question loop in lock-step
+                # with the TUI's tabs. (Multi-select tabs do NOT auto-advance —
+                # see the is_multi branch, which sends an explicit Tab.)
                 #
                 # Reaction-sourced answers are always single-digit "1"-"4"
                 # (from `_NUMERIC_REACTIONS`); free-text replies could be a
                 # number or a free-form string, both of which we still want
                 # to inject literally and let claude's TUI parse — so for
-                # non-reaction sources we fall through to the legacy
-                # digit + Enter path.
+                # non-reaction sources we fall through to the legacy inject path.
                 if (
                     source == "reaction"
                     and isinstance(answer, str)
@@ -2856,7 +2878,7 @@ class TaskRegistry:
                 ):
                     try:
                         await self._zellij.send_keys(
-                            task.zellij_pane_id, ord(answer), 9
+                            task.zellij_pane_id, ord(answer)
                         )
                     except Exception:
                         logger.exception(
@@ -2870,10 +2892,18 @@ class TaskRegistry:
             # Brief pause so claude's TUI has time to advance before we post
             # the next prompt (or the final Enter).
             await asyncio.sleep(0.5)
+            await self._askq_debug_dump(task, f"after-Q{idx}-keys")
 
         # After the last question, the TUI shows a "submit" screen — Enter
         # confirms and lets the AskUserQuestion tool return.
         if any_answered and task.zellij_pane_id:
+            await self._askq_debug_dump(task, "before-final-enter")
+            # Completeness guard: the review screen prints "⚠ You have not
+            # answered all questions" when one or more answers never registered.
+            # Catch it here so a silently-partial submit (a dropped question) is
+            # surfaced to the user instead of vanishing — the keystroke
+            # choreography is TUI-version-sensitive and we'd rather fail loud.
+            await self._warn_if_answers_incomplete(task)
             logger.info(
                 "ask_question: sending final submit Enter for task %s",
                 task.task_id[:8],
@@ -2888,6 +2918,65 @@ class TaskRegistry:
             # diagnosis; under BRIDGE_ASKQ_CLOSED_LOOP it also retries Enter and
             # surfaces a recovery notice if the modal never closed.
             await self._confirm_ask_submit(task, questions)
+
+    # When set (BRIDGE_ASKQ_DEBUG=1), _askq_debug_dump logs the full pane
+    # viewport at each labelled step of the AskUserQuestion keystroke
+    # choreography (modal-initial, after-Qn-keys, the per-toggle multi-select
+    # steps, before-final-enter). Off by default — these dumps are verbose and
+    # only needed when reverse-engineering the TUI against a new Claude Code
+    # version. Read once at import; toggling requires a daemon restart.
+    _ASKQ_DEBUG = os.environ.get("BRIDGE_ASKQ_DEBUG", "") == "1"
+
+    async def _askq_debug_dump(self, task: "Task", label: str) -> None:
+        """Under BRIDGE_ASKQ_DEBUG=1, log the full pane viewport at a labelled
+        point in the AskUserQuestion keystroke choreography, so the TUI's
+        actual behaviour (where Tab lands, whether a checkbox toggled, what the
+        final Enter acts on) is visible. No-op otherwise."""
+        if not self._ASKQ_DEBUG or not task.zellij_pane_id:
+            return
+        try:
+            dump = await self._zellij.dump_pane(task.zellij_pane_id, lines=45)
+        except Exception:
+            logger.exception("askq DEBUG dump failed (%s)", label)
+            return
+        logger.info(
+            "askq DEBUG [%s] task=%s pane:\n%s\n<<<end %s>>>",
+            label, task.task_id[:8], dump, label,
+        )
+
+    # Substring the AskUserQuestion review screen prints when one or more
+    # answers never registered. Matched case-insensitively.
+    _ASKQ_INCOMPLETE_MARKER = "have not answered all questions"
+
+    async def _warn_if_answers_incomplete(self, task: "Task") -> None:
+        """If the review screen reports unanswered questions, log it and post a
+        heads-up to the thread. The submit still proceeds (so Claude isn't left
+        stuck on the form), but the user learns an answer may have been dropped
+        rather than silently receiving a partial result."""
+        if not task.zellij_pane_id:
+            return
+        try:
+            review = await self._zellij.dump_pane(task.zellij_pane_id, lines=45)
+        except Exception:
+            logger.exception("askq: completeness dump failed for task %s", task.task_id)
+            return
+        if not review or self._ASKQ_INCOMPLETE_MARKER not in review.lower():
+            return
+        logger.warning(
+            "askq: review screen reports unanswered questions for task %s — "
+            "an answer may not have registered",
+            task.task_id[:8],
+        )
+        try:
+            await self._bot.post(
+                "⚠ Some answers may not have registered. If Claude's reply looks "
+                "like it's missing one, re-send that answer in this thread.",
+                thread_id=task.thread_id,
+            )
+        except Exception:
+            logger.exception(
+                "askq: failed to post completeness warning for task %s", task.task_id
+            )
 
     # When set (BRIDGE_ASKQ_CLOSED_LOOP=1), _confirm_ask_submit actively retries
     # the submit Enter and posts a recovery notice if the AskUserQuestion modal
