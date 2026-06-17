@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ from typing import Any
 import aiosqlite
 
 from bridge import state
+from bridge import weft
 from bridge.bot import Bot
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,36 @@ logger = logging.getLogger(__name__)
 DEFAULT_APPROVAL_TIMEOUT = 600.0  # seconds
 
 TUI_DEFAULT_TIMEOUT = 600.0
+
+# How long a first-promotion-gate prompt waits for the human's one-time OK before
+# it lapses (no promotion; can re-prompt later). Off the approval path, so this
+# never blocks a tool call.
+PROMOTION_GATE_TIMEOUT = 600.0
+
+# After a declined/lapsed first-promotion gate, suppress re-prompting the same
+# action for this long so a stream of approvals doesn't spam the gate prompt.
+PROMOTION_GATE_COOLDOWN = 3600.0
+
+# Emoji the human reacts with to revoke an auto-allow after the fact (post-hoc
+# veto). The auto-allow notice is seeded with it for one-tap revoke.
+_VETO_EMOJI = "🛑"
+
+
+def _env_autonomy_ttl_days() -> float:
+    """Read BRIDGE_WEFT_AUTONOMY_TTL_DAYS (days an auto-allow promotion lives
+    before it must be re-earned). Defaults to weft.DEFAULT_AUTONOMY_TTL_DAYS (7);
+    <=0 disables expiry. Unparseable values fall back to the default."""
+    raw = os.environ.get("BRIDGE_WEFT_AUTONOMY_TTL_DAYS", "")
+    if not raw:
+        return weft.DEFAULT_AUTONOMY_TTL_DAYS
+    try:
+        return float(raw)
+    except ValueError:
+        logger.warning(
+            "BRIDGE_WEFT_AUTONOMY_TTL_DAYS=%r is not a number — using default %s",
+            raw, weft.DEFAULT_AUTONOMY_TTL_DAYS,
+        )
+        return weft.DEFAULT_AUTONOMY_TTL_DAYS
 
 
 _NUMERIC_REACTIONS = {
@@ -58,6 +90,28 @@ class _PendingApproval:
     created_at: int
     future: asyncio.Future  # resolves to (decision: str, reason: str)
     message_id: int | None = None  # Discord message id; set after we post the prompt
+    resolved_via_reply: bool = False  # True when a text reply (Discuss) resolved it, not a bare reaction
+
+
+@dataclass
+class _PendingPromotionGate:
+    """A pending first-promotion-gate prompt: the one-time human OK before an
+    action's first earned->always crossing. Resolves to True (grant) / False
+    (decline)."""
+    action_category: str
+    thread_id: int
+    future: asyncio.Future  # resolves to bool (granted)
+    message_id: int | None = None
+    reason: str | None = None
+
+
+@dataclass
+class _AutoAllowNotice:
+    """Tracks an auto-allow notice message so the human can react to revoke the
+    trust that produced it (post-hoc veto)."""
+    category: str
+    description: str
+    thread_id: int
 
 
 @dataclass
@@ -85,6 +139,10 @@ class ApprovalRouter:
         *,
         timeout: float = DEFAULT_APPROVAL_TIMEOUT,
         tui_timeout: float = TUI_DEFAULT_TIMEOUT,
+        weft_client: "weft.WeftCalibrationClient | None" = None,
+        autonomy_enabled: bool | None = None,
+        autonomy_ttl_days: float | None = None,
+        promotion_gate_timeout: float = PROMOTION_GATE_TIMEOUT,
     ) -> None:
         # `bot` may be None at construction time (server.serve constructs the
         # router before the Bot exists, then calls `bind_bot` once it does)
@@ -94,8 +152,33 @@ class ApprovalRouter:
         self._conn = conn
         self._timeout = timeout
         self._tui_timeout = tui_timeout
+        # Best-effort tee of approval decisions into Weft's calibration dial.
+        # None → tee disabled (Weft unconfigured); the approval path is unaffected.
+        self._weft = weft_client
+        # The v0 auto-allow loop-closer: when enabled, high-tier tools skip the
+        # Discord round-trip (auto-allow) and never-tier tools auto-deny. OFF by
+        # default — this changes the safety posture (an agent runs tools without a
+        # human ✅), so the spike opts in explicitly via BRIDGE_WEFT_AUTONOMY=1.
+        if autonomy_enabled is None:
+            autonomy_enabled = os.environ.get("BRIDGE_WEFT_AUTONOMY", "") == "1"
+        self._autonomy_enabled = autonomy_enabled
+        # Days an auto-allow promotion lives before it must be re-earned (bridge-
+        # enforced; Weft has no TTL). <=0 disables expiry.
+        if autonomy_ttl_days is None:
+            autonomy_ttl_days = _env_autonomy_ttl_days()
+        self._autonomy_ttl_days = autonomy_ttl_days
+        self._promotion_gate_timeout = promotion_gate_timeout
         self._by_request_id: dict[str, _PendingApproval] = {}
         self._by_message_id: dict[int, _PendingApproval] = {}
+        # First-promotion gate prompts awaiting a ✅/❌, keyed by their message id.
+        self._promo_gate_by_message_id: dict[int, _PendingPromotionGate] = {}
+        # Per-category suppression window after a declined/lapsed gate (epoch secs).
+        self._promo_gate_cooldown: dict[str, float] = {}
+        # Auto-allow notice messages eligible for a post-hoc veto, keyed by msg id.
+        self._auto_notice_by_message_id: dict[int, _AutoAllowNotice] = {}
+        # Strong refs to fire-and-forget tee/apply tasks so they aren't GC'd
+        # mid-flight (a gate prompt can keep one alive for minutes).
+        self._bg_tasks: set[asyncio.Task] = set()
         self._tui_pending: dict[str, _PendingTuiAnswer] = {}
         self._tui_by_message_id: dict[int, _PendingTuiAnswer] = {}
         self._tui_by_thread_id: dict[int, list[_PendingTuiAnswer]] = {}
@@ -120,6 +203,17 @@ class ApprovalRouter:
 
         Returns (decision, reason). Always returns — never raises (timeout → ('deny', '...')).
         """
+        # Loop-closer: if Weft autonomy gating is on, a tool the dial has come to
+        # trust (tier=always) skips the phone entirely, and a never-tier tool is
+        # auto-denied. Everything ambiguous still asks the human. Returns early
+        # without teeing — auto-decisions are the payoff, not training signal.
+        auto = await self._autonomy_precheck(tool_name, tool_input)
+        if auto is not None:
+            return await self._finalize_auto_decision(
+                auto, tool_name=tool_name, tool_input=tool_input,
+                request_id=request_id, task_id=task_id, thread_id=thread_id,
+            )
+
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
         created_at = int(time.time())
@@ -158,9 +252,11 @@ class ApprovalRouter:
             await self._cleanup(request_id)
             return ("deny", "failed to post approval prompt")
 
+        timed_out = False
         try:
             decision, reason = await asyncio.wait_for(fut, timeout=self._timeout)
         except asyncio.TimeoutError:
+            timed_out = True
             decision, reason = ("deny", "approval timed out")
             try:
                 await self._bot.post("🛡 ❌ Denied (timeout)", thread_id=thread_id)
@@ -183,16 +279,403 @@ class ApprovalRouter:
         except Exception:
             logger.exception("failed to log approval decision")
 
+        # Tee the judgment into Weft's calibration dial (best-effort, fire-and-forget).
+        # A timeout also resolves to decision='deny' but is the user's ABSENCE, not a
+        # judgment — teeing it would train the dial to distrust a tool the user never
+        # actually rejected. So timeouts are skipped explicitly (not via the deny path).
+        # A deny resolved via a text REPLY is the 'Discuss' affordance → 'modified'.
+        self._tee_to_weft(
+            tool_name, tool_input, decision, request_id, task_id,
+            thread_id=thread_id,
+            timed_out=timed_out, discussed=pending.resolved_via_reply, reason=reason,
+        )
+
         return (decision, reason)
+
+    async def _autonomy_precheck(
+        self, tool_name: str, tool_input: dict[str, Any]
+    ) -> tuple[str, str] | None:
+        """Consult Weft's autonomy tier for a tool. Returns a short-circuit
+        (decision, reason) for trusted/forbidden tools, or None to ask the human.
+
+        Bash is gated on its DERIVED sub-class (`Bash:read`/`write`/`net`/...),
+        the same key the tee trains on — so trust is per-command-class, never on
+        "Bash" wholesale. Crucially, a `never`/blocked policy on the parent `Bash`
+        still blocks every sub-class: sub-classing must not open a hole around a
+        blanket Bash block.
+
+        Fail-SAFE, never fail-OPEN: if gating is off, Weft is unreachable, or the
+        tier is anything other than an explicit always/never, we return None so the
+        normal Discord approval round-trip runs. We only auto-allow on an explicit
+        permitted always-tier, and only auto-deny on an explicit never/blocked.
+        """
+        if not self._autonomy_enabled or self._weft is None:
+            return None
+        category = weft.derive_category(tool_name, tool_input)
+        # If sub-classed (category != tool_name, i.e. a Bash:* key), a never/blocked
+        # policy on the PARENT tool must still hard-deny — check it first.
+        if category != tool_name:
+            parent = await self._weft.autonomy_check(tool_name)
+            if parent is not None and (parent.get("blocked") or parent.get("tier") == "never"):
+                return ("deny", f"auto-denied: Weft autonomy policy = never ({tool_name})")
+        info = await self._weft.autonomy_check(category)
+        if info is None:
+            return None  # couldn't decide → ask the human
+        tier = info.get("tier")
+        if info.get("blocked") or tier == "never":
+            return ("deny", f"auto-denied: Weft autonomy policy = never ({category})")
+        if tier == "always" and info.get("permitted") and not info.get("requires_approval", True):
+            # TTL: an always-tier promotion older than the configured lifetime (or
+            # one the bridge has no record of granting) is stale. Pull it back to
+            # 'earned' and ask the human, so trust must be re-earned. Weft has no
+            # native TTL — this is the bridge's job.
+            promoted_at = await state.get_promoted_at(self._conn, category)
+            if weft.is_promotion_expired(promoted_at, int(time.time()), self._autonomy_ttl_days):
+                await self._weft.force_demote(
+                    category, reason=f"TTL expired (>{self._autonomy_ttl_days:g}d) — re-earn"
+                )
+                await state.clear_promotion(self._conn, category)
+                logger.info("Weft autonomy: %s promotion expired (TTL) → ask", category)
+                return None  # ask the human; trust must be re-earned
+            return ("allow", f"auto-approved: Weft autonomy tier = always ({category})")
+        return None  # 'earned' / ambiguous → ask the human
+
+    async def _finalize_auto_decision(
+        self,
+        auto: tuple[str, str],
+        *,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        request_id: str,
+        task_id: str,
+        thread_id: int,
+    ) -> tuple[str, str]:
+        """Persist an auto-decision for audit and notify Discord (non-blocking).
+
+        The decision is logged to approval_log so the spike can compute the
+        manual-fraction tripwire (manual decisions / total — auto ones carry an
+        'auto-…' reason). It is deliberately NOT teed to Weft calibration: an
+        auto-decision is the dial's output, not a fresh human judgment.
+        """
+        decision, reason = auto
+        try:
+            await state.log_approval(
+                self._conn,
+                request_id=request_id,
+                task_id=task_id,
+                tool_name=tool_name,
+                tool_input_json=json.dumps(tool_input, default=str),
+                decision=decision,
+                decision_reason=reason,
+            )
+        except Exception:
+            logger.exception("failed to log auto-decision")
+        # Transparency: show the user the loop closing, without blocking on it.
+        # An auto-ALLOW notice is also the post-hoc veto surface: the human can
+        # react 🛑 to revoke the trust that produced it (see _maybe_handle_veto).
+        if self._bot is not None:
+            icon = "✅" if decision == "allow" else "🛑"
+            body = f"{icon} auto-{decision} `{tool_name}` — {reason}"
+            if decision == "allow":
+                body += f"\n(react {_VETO_EMOJI} to revoke — pulls `{tool_name}` back to ask)"
+            try:
+                message_ids = await self._bot.post(body, thread_id=thread_id)
+            except Exception:
+                logger.exception("failed to post auto-decision notice")
+                message_ids = []
+            if decision == "allow" and message_ids:
+                notice_msg_id = message_ids[0]
+                category = weft.derive_category(tool_name, tool_input)
+                async with self._lock:
+                    self._register_auto_notice(
+                        notice_msg_id,
+                        _AutoAllowNotice(
+                            category=category,
+                            description=weft.summarize_tool_input(tool_name, tool_input),
+                            thread_id=thread_id,
+                        ),
+                    )
+                try:
+                    await self._bot.add_reactions(notice_msg_id, thread_id, [_VETO_EMOJI])
+                except Exception:
+                    logger.exception("failed to seed veto reaction")
+        return (decision, reason)
+
+    def _register_auto_notice(self, message_id: int, notice: _AutoAllowNotice) -> None:
+        """Track an auto-allow notice for veto, bounding the registry so it can't
+        grow without limit (drops the oldest entry past the cap). Caller holds the
+        lock."""
+        self._auto_notice_by_message_id[message_id] = notice
+        _CAP = 256
+        while len(self._auto_notice_by_message_id) > _CAP:
+            oldest = next(iter(self._auto_notice_by_message_id))
+            self._auto_notice_by_message_id.pop(oldest, None)
+
+    def _tee_to_weft(
+        self,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        decision: str,
+        request_id: str,
+        task_id: str,
+        *,
+        thread_id: int,
+        timed_out: bool = False,
+        discussed: bool = False,
+        reason: str = "",
+    ) -> None:
+        """Fire-and-forget a calibration event to Weft. Never blocks or raises."""
+        if self._weft is None or timed_out:
+            return
+        outcome = weft.outcome_for(decision, discussed=discussed)
+        if outcome is None:
+            return
+        description = weft.summarize_tool_input(tool_name, tool_input)
+        context = {"request_id": request_id, "task_id": task_id, "source": "discord-bridge"}
+        # A 'modified' outcome carries the user's course-correction — keep it on the
+        # record so the dial (and later review) can see WHAT the user steered toward.
+        if outcome == "modified" and reason:
+            context["user_feedback"] = reason
+        # create_task keeps the HTTP round-trip off the approval path. We don't
+        # await it; the reference is intentionally dropped (best-effort tee).
+        # Bash is sub-classed (read/write/net/vcs/other) so the dial trains per
+        # command-class, not on "Bash" as a whole. This is the SAME key the
+        # precheck gates on — train and gate must agree or the loop never closes.
+        action_category = weft.derive_category(tool_name, tool_input)
+        task = asyncio.create_task(
+            self._tee_and_apply(
+                action_category=action_category,
+                description=description,
+                outcome=outcome,
+                context=context,
+                thread_id=thread_id,
+            )
+        )
+        # Keep a strong ref until done — the first-promotion gate can keep this
+        # task alive for minutes, and a dropped reference risks mid-flight GC.
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _tee_and_apply(
+        self,
+        *,
+        action_category: str,
+        description: str,
+        outcome: str,
+        context: dict[str, Any],
+        thread_id: int,
+    ) -> None:
+        """Record one calibration event, then — only when the loop-closer is
+        enabled — apply any promote/demote recommendation so the persisted tier
+        actually moves.
+
+        weft_calibrate only *recommends* a tier change; nothing in Weft applies
+        it. This is the step that closes the loop. Gated behind the same
+        BRIDGE_WEFT_AUTONOMY flag as the auto-allow precheck: with it OFF the tee
+        is pure data collection (no autonomy-state mutation); only with it ON do
+        approvals actually promote tools toward auto-allow. Best-effort end to
+        end — the whole method runs off the approval path and never raises.
+        """
+        if self._weft is None:
+            return
+        payload = await self._weft.calibrate(
+            action_category=action_category,
+            action_description=description,
+            outcome=outcome,
+            context=context,
+        )
+        if payload is None or not self._autonomy_enabled:
+            return
+        # Demote-on-single-deny: a flat rejection pulls an auto-allowed tool back
+        # NOW, ahead of Weft's 3-record/50%-rejection threshold. A 'modified'
+        # (Discuss) outcome is a steer, not a rejection, so it does NOT demote.
+        if outcome == "rejected":
+            demoted = await self._weft.force_demote(
+                action_category, reason="single-deny demote (one regret revokes auto-allow)"
+            )
+            if demoted:
+                await state.clear_promotion(self._conn, action_category)
+        evaluation = payload.get("tier_evaluation") or {}
+        recommendation = evaluation.get("recommendation")
+        if recommendation == "demote":
+            await self._weft.apply_recommendation(
+                action_category, "demote", reason=evaluation.get("reason")
+            )
+            await state.clear_promotion(self._conn, action_category)
+        elif recommendation == "promote":
+            await self._maybe_promote(
+                action_category,
+                description=description,
+                thread_id=thread_id,
+                reason=evaluation.get("reason"),
+            )
+
+    async def _maybe_promote(
+        self, action_category: str, *, description: str, thread_id: int, reason: str | None
+    ) -> None:
+        """Apply a promote recommendation — but the FIRST earned->always crossing
+        per action needs a one-time human OK (the first-promotion gate). Once that
+        gate has been cleared, later re-promotions are automatic.
+        """
+        if await state.has_cleared_promotion_gate(self._conn, action_category):
+            applied = await self._weft.apply_recommendation(
+                action_category, "promote", reason=reason
+            )
+            if applied:
+                await state.mark_promoted(self._conn, action_category, now=int(time.time()))
+            return
+        # Gate not yet cleared. Respect a cooldown from a recent decline/lapse so a
+        # run of approvals doesn't re-prompt every time.
+        now = time.time()
+        if now < self._promo_gate_cooldown.get(action_category, 0.0):
+            return
+        # Don't stack a second prompt while one is already pending for this action.
+        async with self._lock:
+            already_pending = any(
+                g.action_category == action_category and not g.future.done()
+                for g in self._promo_gate_by_message_id.values()
+            )
+        if already_pending:
+            return
+        await self._prompt_first_promotion(
+            action_category, description=description, thread_id=thread_id, reason=reason
+        )
+
+    async def _prompt_first_promotion(
+        self, action_category: str, *, description: str, thread_id: int, reason: str | None
+    ) -> None:
+        """Post the one-time first-promotion gate prompt and await ✅/❌. On grant,
+        apply the promotion and record it (clears the gate for good). On decline or
+        timeout, leave the action at 'earned' and start a cooldown. Fail-safe: if
+        we can't ask (no bot), we do NOT promote."""
+        if self._bot is None:
+            return
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future = loop.create_future()
+        gate = _PendingPromotionGate(
+            action_category=action_category, thread_id=thread_id, future=fut, reason=reason
+        )
+        body = (
+            f"🔓 `{action_category}` has earned auto-allow"
+            + (f" — {reason}" if reason else "")
+            + ".\nGrant **standing** auto-allow (skip the prompt for it from now on)? React ✅ / ❌"
+        )
+        try:
+            message_ids = await self._bot.post(body, thread_id=thread_id)
+            if not message_ids:
+                return
+            msg_id = message_ids[0]
+            gate.message_id = msg_id
+            async with self._lock:
+                self._promo_gate_by_message_id[msg_id] = gate
+            await self._bot.add_reactions(msg_id, thread_id, ["✅", "❌"])
+        except Exception:
+            logger.exception("failed to post first-promotion gate prompt")
+            async with self._lock:
+                if gate.message_id is not None:
+                    self._promo_gate_by_message_id.pop(gate.message_id, None)
+            return
+
+        try:
+            granted = await asyncio.wait_for(fut, timeout=self._promotion_gate_timeout)
+        except asyncio.TimeoutError:
+            granted = False  # no answer → don't promote; allow a later re-prompt
+        finally:
+            async with self._lock:
+                if gate.message_id is not None:
+                    self._promo_gate_by_message_id.pop(gate.message_id, None)
+
+        if not granted:
+            # Declined or lapsed: stay at 'earned' and cool down re-prompting.
+            self._promo_gate_cooldown[action_category] = time.time() + PROMOTION_GATE_COOLDOWN
+            return
+        applied = await self._weft.apply_recommendation(
+            action_category, "promote", reason=reason
+        )
+        if applied:
+            await state.mark_promoted(self._conn, action_category, now=int(time.time()))
+        if self._bot is not None:
+            ttl = self._autonomy_ttl_days
+            suffix = f" (expires in {ttl:g}d; re-earn to renew)" if ttl > 0 else ""
+            try:
+                await self._bot.post(
+                    f"✅ `{action_category}` promoted to auto-allow{suffix}.",
+                    thread_id=thread_id,
+                )
+            except Exception:
+                logger.exception("failed to post promotion confirmation")
+
+    async def _maybe_resolve_promo_gate(self, message_id: int, emoji: str) -> bool:
+        """Resolve a first-promotion gate prompt from a ✅/❌ reaction. Returns
+        True if this message was a gate prompt (handled), else False."""
+        async with self._lock:
+            gate = self._promo_gate_by_message_id.get(message_id)
+        if gate is None:
+            return False
+        if gate.future.done():
+            return True  # already resolved — but it WAS a gate message; swallow
+        gate.future.set_result(emoji == "✅")
+        return True
+
+    async def _maybe_handle_veto(self, message_id: int) -> bool:
+        """Handle a post-hoc veto: the human reacted to an auto-allow notice to
+        revoke the trust that produced it. Force-demotes the action to 'earned'
+        immediately, clears the bridge promotion record, and tees a 'rejected' so
+        calibration history reflects the regret. One-shot per notice. Returns True
+        if this message was a vetoable auto-allow notice, else False."""
+        async with self._lock:
+            notice = self._auto_notice_by_message_id.pop(message_id, None)
+        if notice is None:
+            return False
+        category = notice.category
+        if self._weft is not None:
+            await self._weft.force_demote(
+                category, reason="post-hoc veto (human revoked an auto-allowed call)"
+            )
+            # Tee the regret as a rejection (best-effort, off-path) so the dial learns.
+            vt = asyncio.create_task(
+                self._weft.calibrate(
+                    action_category=category,
+                    action_description=notice.description,
+                    outcome="rejected",
+                    context={"source": "discord-bridge", "veto": True},
+                )
+            )
+            self._bg_tasks.add(vt)
+            vt.add_done_callback(self._bg_tasks.discard)
+        await state.clear_promotion(self._conn, category)
+        logger.info("Weft autonomy: %s revoked by post-hoc veto → earned", category)
+        if self._bot is not None:
+            try:
+                await self._bot.post(
+                    f"🛑 revoked auto-allow for `{category}` — back to ask (re-earn to restore).",
+                    thread_id=notice.thread_id,
+                )
+            except Exception:
+                logger.exception("failed to post veto confirmation")
+        return True
 
     async def resolve_by_reaction(self, message_id: int, emoji: str, user_is_self_bot: bool) -> bool:
         """Called by the bot on reaction-add. Returns True if a Future was resolved.
 
         Filters out reactions added by the bridge's own bot user (user_is_self_bot=True).
         Reactions from other bots in the channel ARE processed.
+
+        This is the single entry point for ALL reaction-add events, so it also
+        routes two autonomy affordances that live on non-approval messages: the
+        post-hoc veto (🛑/❌ on an auto-allow notice) and the first-promotion gate
+        (✅/❌ on a gate prompt). Those are checked before normal approval routing.
         """
         if user_is_self_bot:
             return False
+        # Post-hoc veto: 🛑 (or ❌) on an auto-allow notice revokes that trust.
+        if emoji in (_VETO_EMOJI, "❌"):
+            if await self._maybe_handle_veto(message_id):
+                return True
+        # First-promotion gate: ✅/❌ on a gate prompt grants/declines standing trust.
+        if emoji in _REACTION_DECISIONS:
+            if await self._maybe_resolve_promo_gate(message_id, emoji):
+                return True
         if emoji not in _REACTION_DECISIONS:
             return False
         async with self._lock:
@@ -235,6 +718,10 @@ class ApprovalRouter:
             return False
         # Most-recent-first: select by created_at
         pending = max(candidates, key=lambda p: p.created_at)
+        # Mark this as the 'Discuss' path: the user replied with a course-correction
+        # rather than a bare ❌. The decision is still 'deny' (the tool doesn't run as
+        # proposed) but the tee records it as 'modified', and the reply is the steer.
+        pending.resolved_via_reply = True
         pending.future.set_result(("deny", stripped))
         return True
 

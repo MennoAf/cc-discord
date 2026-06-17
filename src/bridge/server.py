@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 import discord
 from aiohttp import web
 
+from bridge import weft
 from bridge.approvals import ApprovalRouter
 from bridge.bot import Bot, BotNotReady
 from bridge.listener import Listener, _PendingAsk
@@ -457,7 +458,10 @@ async def serve(secrets: Secrets, *, host: str = "127.0.0.1", port: int = 8787) 
     await zellij.ensure_session_alive()
 
     conn = await state.open_db()
-    approval_router = ApprovalRouter(None, conn)
+    # Best-effort tee of approval decisions into Weft's calibration dial.
+    # Returns None (tee disabled) if Weft isn't configured on this machine.
+    weft_client = weft.WeftCalibrationClient.from_env_or_config()
+    approval_router = ApprovalRouter(None, conn, weft_client=weft_client)
     task_registry = TaskRegistry(conn, None, zellij, approval_router)
     await task_registry.load_from_db(reconcile_with_zellij=True)
 

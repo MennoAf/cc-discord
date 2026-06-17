@@ -146,6 +146,20 @@ async def init_schema(conn: aiosqlite.Connection) -> None:
             updated_at INTEGER NOT NULL
         )
     """)
+    # Bridge-side record of auto-allow promotions. Backs two things Weft itself
+    # does not track: (1) the TTL — `promoted_at` is when the action was last
+    # promoted to `always`, so the precheck can expire stale trust; (2) the
+    # first-promotion gate — a row's mere existence (`first_approved_at`) means
+    # the one-time human OK was already given for this action, so later
+    # re-promotions are automatic. `promoted_at` is NULL while NOT currently
+    # promoted (demoted / vetoed / expired); `first_approved_at` is permanent.
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS autonomy_promotions (
+            action TEXT PRIMARY KEY,
+            first_approved_at INTEGER NOT NULL,
+            promoted_at INTEGER
+        )
+    """)
     await conn.commit()
 
 
@@ -381,6 +395,64 @@ async def list_approvals_for_task(conn: aiosqlite.Connection, task_id: str) -> l
         )
         for row in rows
     ]
+
+
+async def mark_promoted(
+    conn: aiosqlite.Connection, action: str, *, now: int | None = None
+) -> None:
+    """Record that `action` is auto-allow promoted as of `now`.
+
+    Sets `first_approved_at` on the first promotion (the durable first-promotion
+    -gate-cleared marker) and refreshes `promoted_at` to `now` every time (the
+    TTL clock). On a re-promotion the existing `first_approved_at` is preserved.
+    """
+    now_val = now or int(time.time())
+    await conn.execute(
+        """
+        INSERT INTO autonomy_promotions (action, first_approved_at, promoted_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(action) DO UPDATE SET promoted_at = excluded.promoted_at
+        """,
+        (action, now_val, now_val),
+    )
+    await conn.commit()
+
+
+async def clear_promotion(conn: aiosqlite.Connection, action: str) -> None:
+    """Mark `action` as no longer actively promoted (demoted / vetoed / expired).
+
+    Nulls `promoted_at` but PRESERVES `first_approved_at`, so the first-promotion
+    gate stays cleared — a later re-earn promotes automatically without re-asking.
+    No-op if there is no row.
+    """
+    await conn.execute(
+        "UPDATE autonomy_promotions SET promoted_at = NULL WHERE action = ?",
+        (action,),
+    )
+    await conn.commit()
+
+
+async def get_promoted_at(conn: aiosqlite.Connection, action: str) -> int | None:
+    """Return when `action` was last promoted to `always`, or None if it has no
+    row or is not currently promoted (`promoted_at` is NULL)."""
+    cursor = await conn.execute(
+        "SELECT promoted_at FROM autonomy_promotions WHERE action = ?",
+        (action,),
+    )
+    row = await cursor.fetchone()
+    if row is None:
+        return None
+    return row[0]
+
+
+async def has_cleared_promotion_gate(conn: aiosqlite.Connection, action: str) -> bool:
+    """True if the first-promotion gate has ever been cleared for `action` (a row
+    exists), so a promotion can be applied automatically without re-prompting."""
+    cursor = await conn.execute(
+        "SELECT 1 FROM autonomy_promotions WHERE action = ?",
+        (action,),
+    )
+    return (await cursor.fetchone()) is not None
 
 
 async def get_pin(conn: aiosqlite.Connection, channel_id: int) -> PinRow | None:
