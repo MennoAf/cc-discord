@@ -18,6 +18,7 @@ from pathlib import Path
 import click
 
 import bridge
+from bridge import metrics, state
 from bridge.bot import Bot
 from bridge.secrets import SECRETS_FILE, SecretsError, load_secrets, write_secrets, Secrets, secrets_file_perms
 from bridge.server import serve as serve_server
@@ -665,6 +666,36 @@ def reset(yes: bool, keep_db: bool) -> None:
         err=True,
     )
     sys.exit(1)
+
+
+@cli.command(name="autonomy-metrics")
+@click.option(
+    "--db",
+    "db_path",
+    default=None,
+    help=f"Path to the state DB (default: {state.DEFAULT_DB_PATH}).",
+)
+def autonomy_metrics(db_path: str | None) -> None:
+    """Report the §9 trust-compression tripwire from the approval log.
+
+    Reads every decision in `approval_log` and prints manual-fraction (with its
+    first-half→second-half trend), regret-rate, modified-fraction, and a
+    per-category breakdown — the falsifiable readout for the dogfood.
+    """
+    path = Path(db_path) if db_path else state.DEFAULT_DB_PATH
+    if not path.exists():
+        click.echo(f"[warn] state db not found at {path} — nothing to report.", err=True)
+        sys.exit(1)
+
+    async def _run() -> str:
+        conn = await state.open_db(path)
+        try:
+            rows = await state.list_all_approvals(conn)
+        finally:
+            await state.close_db(conn)
+        return metrics.format_report(metrics.compute_metrics(rows))
+
+    click.echo(asyncio.run(_run()))
 
 
 def main() -> None:

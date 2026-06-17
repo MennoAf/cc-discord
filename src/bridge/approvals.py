@@ -112,6 +112,10 @@ class _AutoAllowNotice:
     category: str
     description: str
     thread_id: int
+    # Identity of the auto-allow this notice is for, so a veto can be written to
+    # approval_log (audit trail + the regret-rate tripwire) tied back to it.
+    request_id: str
+    task_id: str
 
 
 @dataclass
@@ -393,6 +397,8 @@ class ApprovalRouter:
                             category=category,
                             description=weft.summarize_tool_input(tool_name, tool_input),
                             thread_id=thread_id,
+                            request_id=request_id,
+                            task_id=task_id,
                         ),
                     )
                 try:
@@ -628,6 +634,22 @@ class ApprovalRouter:
         if notice is None:
             return False
         category = notice.category
+        # Record the veto in approval_log (audit trail + the regret-rate tripwire:
+        # vetoes / auto-allows). A synthetic request_id keeps the PK unique while
+        # tying back to the auto-allow it revokes; tool_name carries the category so
+        # the metrics re-derive the same grain. Best-effort — must not break the veto.
+        try:
+            await state.log_approval(
+                self._conn,
+                request_id=f"veto-{notice.request_id}",
+                task_id=notice.task_id,
+                tool_name=category,
+                tool_input_json="{}",
+                decision="deny",
+                decision_reason=f"veto: revoked auto-allow ({category})",
+            )
+        except Exception:
+            logger.exception("failed to log veto to approval_log")
         if self._weft is not None:
             await self._weft.force_demote(
                 category, reason="post-hoc veto (human revoked an auto-allowed call)"

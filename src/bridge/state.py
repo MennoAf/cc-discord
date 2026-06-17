@@ -397,6 +397,30 @@ async def list_approvals_for_task(conn: aiosqlite.Connection, task_id: str) -> l
     ]
 
 
+async def list_all_approvals(conn: aiosqlite.Connection) -> list[ApprovalLogRow]:
+    """List every approval_log entry across all tasks, ordered by decided_at ASC.
+
+    Backs the autonomy tripwire report (`bridge autonomy-metrics`), which needs the
+    whole decision history — manual, auto, and post-hoc vetoes — not one task's slice.
+    """
+    cursor = await conn.execute(
+        "SELECT request_id, task_id, tool_name, tool_input_json, decision, decision_reason, decided_at FROM approval_log ORDER BY decided_at ASC"
+    )
+    rows = await cursor.fetchall()
+    return [
+        ApprovalLogRow(
+            request_id=row[0],
+            task_id=row[1],
+            tool_name=row[2],
+            tool_input_json=row[3],
+            decision=row[4],
+            decision_reason=row[5],
+            decided_at=row[6],
+        )
+        for row in rows
+    ]
+
+
 async def mark_promoted(
     conn: aiosqlite.Connection, action: str, *, now: int | None = None
 ) -> None:

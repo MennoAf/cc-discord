@@ -1487,6 +1487,18 @@ async def test_post_hoc_veto_revokes_auto_allow(tmp_path):
     assert len(recorder.calls) == 1
     assert recorder.calls[0]["outcome"] == "rejected"
     assert recorder.calls[0]["context"].get("veto") is True
+    # The veto is also persisted to approval_log (audit trail + regret-rate tripwire),
+    # tied back to the auto-allow it revokes, and the metrics see it as a regret.
+    from bridge import metrics
+    log_rows = await state.list_all_approvals(conn)
+    veto_rows = [r for r in log_rows if r.request_id == "veto-req-v"]
+    assert len(veto_rows) == 1
+    assert veto_rows[0].decision == "deny"
+    assert veto_rows[0].decision_reason.startswith("veto")
+    m = metrics.compute_metrics(log_rows)
+    assert m.vetoes == 1
+    assert m.auto_allow == 1
+    assert m.regret_rate == 1.0
     # One-shot: a second reaction is a no-op (registry entry already consumed).
     assert await router.resolve_by_reaction(notice_id, "🛑", False) is False
     await state.close_db(conn)
