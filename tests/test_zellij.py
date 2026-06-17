@@ -101,30 +101,77 @@ class TestZellijManager:
         assert patch_exec._call_log == []
 
     async def test_list_panes_filters_cc_prefix(self, patch_exec):
-        """list_panes runs query-tab-names and returns only cc- prefixed tabs."""
+        """list_panes runs `list-panes --json --state --tab`, keeps only cc-
+        prefixed tabs, and reports `exited` truthfully (a tab is exited iff all
+        its panes have exited)."""
+        import json
+
+        panes_json = json.dumps(
+            [
+                {"tab_name": "Tab #1", "exited": False},   # non-cc → filtered out
+                {"tab_name": "cc-aa429dc4", "exited": False},  # alive
+                {"tab_name": "cc-deadbeef", "exited": True},   # exited
+            ]
+        ).encode()
         patch_exec._queue.append(
-            FakeProc(
-                returncode=0,
-                stdout_data=b"Tab #1\ncc-aa429dc4\nTab #2\ncc-deadbeef\n",
-                stderr_data=b"",
-            )
+            FakeProc(returncode=0, stdout_data=panes_json, stderr_data=b"")
         )
         mgr = ZellijManager()
         panes = await mgr.list_panes()
         assert panes == [
             {"id": "cc-aa429dc4", "exited": False},
-            {"id": "cc-deadbeef", "exited": False},
+            {"id": "cc-deadbeef", "exited": True},
         ]
+        # JSON path is tried first.
         argv, _ = patch_exec._call_log[0]
-        assert argv == ("zellij", "--session", "bridge", "action", "query-tab-names")
+        assert argv == (
+            "zellij", "--session", "bridge",
+            "action", "list-panes", "--json", "--state", "--tab",
+        )
 
     async def test_list_panes_failure(self, patch_exec):
+        """Both the JSON list-panes call and the legacy query-tab-names fallback
+        fail → ZellijError surfaces the query-tab-names failure."""
+        # 1) list-panes --json fails → fall back to query-tab-names
+        patch_exec._queue.append(
+            FakeProc(returncode=1, stdout_data=b"", stderr_data=b"list-panes unsupported")
+        )
+        # 2) query-tab-names also fails
         patch_exec._queue.append(
             FakeProc(returncode=1, stdout_data=b"", stderr_data=b"session not found")
         )
         mgr = ZellijManager()
         with pytest.raises(ZellijError, match="query-tab-names failed"):
             await mgr.list_panes()
+
+    async def test_list_panes_fallback_to_query_tab_names(self, patch_exec):
+        """When list-panes --json fails (older zellij), list_panes falls back to
+        query-tab-names and returns cc- tabs with exited=False (the legacy path
+        has no pane-state info)."""
+        # 1) list-panes --json fails
+        patch_exec._queue.append(
+            FakeProc(returncode=1, stdout_data=b"", stderr_data=b"list-panes unsupported")
+        )
+        # 2) query-tab-names succeeds
+        patch_exec._queue.append(
+            FakeProc(returncode=0, stdout_data=b"cc-aa\ncc-bb\n", stderr_data=b"")
+        )
+        mgr = ZellijManager()
+        panes = await mgr.list_panes()
+        assert panes == [
+            {"id": "cc-aa", "exited": False},
+            {"id": "cc-bb", "exited": False},
+        ]
+        # First the JSON call, then the legacy fallback.
+        first_argv, _ = patch_exec._call_log[0]
+        second_argv, _ = patch_exec._call_log[1]
+        assert first_argv == (
+            "zellij", "--session", "bridge",
+            "action", "list-panes", "--json", "--state", "--tab",
+        )
+        assert second_argv == (
+            "zellij", "--session", "bridge", "action", "query-tab-names",
+        )
 
     async def test_write_to_pane_single_line(self, patch_exec):
         """No newline → focus tab + one write-chars, no Enter."""

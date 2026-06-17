@@ -11,6 +11,16 @@ from bridge.tasks import Task, TaskRegistry, TaskSpawnError, _ToolSummaryAggrega
 from bridge.zellij import ZellijError, ZellijManager
 from tests.fakes import FakeBot, FakeZellij
 
+# Valid claude session_id UUIDs. Production (_on_session_start) now validates
+# session_id against _SESSION_ID_RE, rejecting non-UUID placeholders, so tests
+# that drive SessionStart must use real UUID shapes. Kept distinguishable so
+# "old vs new" relationships in rotation tests stay readable.
+UUID_A = "11111111-1111-4111-8111-111111111111"
+UUID_B = "22222222-2222-4222-8222-222222222222"
+UUID_C = "33333333-3333-4333-8333-333333333333"
+UUID_D = "44444444-4444-4444-8444-444444444444"
+UUID_E = "55555555-5555-4555-8555-555555555555"
+
 
 @pytest.fixture
 async def fake_bot():
@@ -181,7 +191,7 @@ class TestTaskRegistry:
         # Handle SessionStart with matching task_id
         body = {
             "hook_event_name": "SessionStart",
-            "session_id": "sess-abc",
+            "session_id": UUID_A,
             "cwd": "/tmp",
             "transcript_path": "/path/to/transcript",
             "env_passthrough": {"CC_DISCORD_TASK_ID": "task-123"},
@@ -191,7 +201,7 @@ class TestTaskRegistry:
         # Task should be updated
         task = registry.get_by_task_id("task-123")
         assert task is not None
-        assert task.current_claude_session_id == "sess-abc"
+        assert task.current_claude_session_id == UUID_A
         assert task.current_transcript_path == "/path/to/transcript"
         assert task.status == "running"
 
@@ -200,7 +210,7 @@ class TestTaskRegistry:
         assert len(posts) == 1
         assert posts[0]["thread_id"] == 999
         assert "🟢 Task started" in posts[0]["content"]
-        assert "sess-abc" in posts[0]["content"]
+        assert UUID_A[:8] in posts[0]["content"]
 
     async def test_handle_event_session_start_rotates_session_id(
         self, fake_bot, fake_zellij, in_memory_db
@@ -214,7 +224,7 @@ class TestTaskRegistry:
             999,
             "/tmp",
             "running",
-            current_claude_session_id="sess-A",
+            current_claude_session_id=UUID_A,
             now=now,
         )
 
@@ -222,13 +232,13 @@ class TestTaskRegistry:
         await registry.load_from_db()
 
         # Verify initial state
-        assert registry.get_by_session_id("sess-A") is not None
-        assert registry.get_by_session_id("sess-B") is None
+        assert registry.get_by_session_id(UUID_A) is not None
+        assert registry.get_by_session_id(UUID_B) is None
 
-        # Rotate session_id to sess-B (e.g., on /clear or /compact)
+        # Rotate session_id to UUID_B (e.g., on /clear or /compact)
         body = {
             "hook_event_name": "SessionStart",
-            "session_id": "sess-B",
+            "session_id": UUID_B,
             "cwd": "/tmp",
             "transcript_path": "/path/to/transcript",
             "env_passthrough": {"CC_DISCORD_TASK_ID": "task-123"},
@@ -238,12 +248,12 @@ class TestTaskRegistry:
         # Task should be updated with new session_id
         task = registry.get_by_task_id("task-123")
         assert task is not None
-        assert task.current_claude_session_id == "sess-B"
+        assert task.current_claude_session_id == UUID_B
 
         # Old session_id mapping should be invalidated
-        assert registry.get_by_session_id("sess-A") is None
+        assert registry.get_by_session_id(UUID_A) is None
         # New session_id mapping should be valid
-        assert registry.get_by_session_id("sess-B") is not None
+        assert registry.get_by_session_id(UUID_B) is not None
 
     async def test_handle_event_session_start_missing_session_id(
         self, fake_bot, fake_zellij, in_memory_db
@@ -330,6 +340,7 @@ class TestTaskRegistry:
         expected_events = {
             "SessionStart",
             "UserPromptSubmit",
+            "PreToolUse",
             "PostToolUse",
             "PostToolUseFailure",
             "Stop",
@@ -357,7 +368,7 @@ class TestTaskRegistry:
         pane_id = "terminal_1"
 
         async def mock_spawn_task(
-            cwd: str, env: dict[str, str], pane_name: str, extra_argv: list[str] | None = None
+            cwd: str, pane_name: str, layout_path: str
         ) -> str:
             return pane_id
 
@@ -405,11 +416,14 @@ class TestTaskRegistry:
     async def test_spawn_task_env_vars(
         self, fake_bot, fake_zellij, in_memory_db, monkeypatch
     ) -> None:
-        """spawn_task injects CC_DISCORD_TASK_ID and BRIDGE_URL into env."""
-        captured_env = {}
+        """spawn_task bakes CC_DISCORD_TASK_ID and BRIDGE_URL into the
+        generated zellij layout file (env is no longer passed to
+        zellij.spawn_task directly — it's written into the KDL layout the
+        spawned `env K=V ... claude` pane sources from)."""
+        captured = {}
 
-        async def mock_spawn_task(cwd: str, env: dict[str, str], pane_name: str, extra_argv: list[str] | None = None) -> str:
-            captured_env.update(env)
+        async def mock_spawn_task(cwd: str, pane_name: str, layout_path: str) -> str:
+            captured["layout_path"] = layout_path
             return "terminal_1"
 
         monkeypatch.setattr(fake_zellij, "spawn_task", mock_spawn_task)
@@ -421,11 +435,14 @@ class TestTaskRegistry:
         try:
             task = await registry.spawn_task("/tmp")
 
-            # Verify CC_DISCORD_TASK_ID is in env
-            assert captured_env["CC_DISCORD_TASK_ID"] == task.task_id
+            from pathlib import Path
+            layout = Path(captured["layout_path"]).read_text()
+
+            # Verify CC_DISCORD_TASK_ID is baked into the layout
+            assert f"CC_DISCORD_TASK_ID={task.task_id}" in layout
 
             # Verify BRIDGE_URL defaults to localhost
-            assert captured_env["BRIDGE_URL"] == "http://127.0.0.1:8787"
+            assert "BRIDGE_URL=http://127.0.0.1:8787" in layout
         finally:
             if old_bridge_url is not None:
                 os.environ["BRIDGE_URL"] = old_bridge_url
@@ -433,11 +450,12 @@ class TestTaskRegistry:
     async def test_spawn_task_env_bridge_url_from_env(
         self, fake_bot, fake_zellij, in_memory_db, monkeypatch
     ) -> None:
-        """spawn_task preserves BRIDGE_URL from os.environ if set."""
-        captured_env = {}
+        """spawn_task preserves BRIDGE_URL from os.environ if set (baked into
+        the generated layout file)."""
+        captured = {}
 
-        async def mock_spawn_task(cwd: str, env: dict[str, str], pane_name: str, extra_argv: list[str] | None = None) -> str:
-            captured_env.update(env)
+        async def mock_spawn_task(cwd: str, pane_name: str, layout_path: str) -> str:
+            captured["layout_path"] = layout_path
             return "terminal_1"
 
         monkeypatch.setattr(fake_zellij, "spawn_task", mock_spawn_task)
@@ -449,8 +467,11 @@ class TestTaskRegistry:
             registry = TaskRegistry(in_memory_db, fake_bot, fake_zellij)
             await registry.spawn_task("/tmp")
 
-            # Verify BRIDGE_URL is preserved from env
-            assert captured_env["BRIDGE_URL"] == "http://example.com:9999"
+            from pathlib import Path
+            layout = Path(captured["layout_path"]).read_text()
+
+            # Verify BRIDGE_URL is preserved from env in the layout
+            assert "BRIDGE_URL=http://example.com:9999" in layout
         finally:
             if old_bridge_url is not None:
                 os.environ["BRIDGE_URL"] = old_bridge_url
@@ -494,7 +515,7 @@ class TestTaskRegistry:
 
         body = {
             "hook_event_name": "SessionStart",
-            "session_id": "sess-abc",
+            "session_id": UUID_A,
             "transcript_path": "/path/to/transcript",
             "env_passthrough": {"CC_DISCORD_TASK_ID": "task-123"},
         }
@@ -504,7 +525,7 @@ class TestTaskRegistry:
         task = registry.get_by_task_id("task-123")
         assert task is not None
         assert task.status == "running"
-        assert task.current_claude_session_id == "sess-abc"
+        assert task.current_claude_session_id == UUID_A
         assert task.current_transcript_path == "/path/to/transcript"
         assert task.last_activity > now
 
@@ -527,7 +548,7 @@ class TestTaskRegistry:
 
         body = {
             "hook_event_name": "SessionStart",
-            "session_id": "sess-abc123",
+            "session_id": UUID_A,
             "transcript_path": "/path/to/transcript",
             "env_passthrough": {"CC_DISCORD_TASK_ID": "task-123"},
         }
@@ -538,7 +559,7 @@ class TestTaskRegistry:
         assert len(posts) == 1
         assert posts[0]["thread_id"] == 999
         assert "🟢 Task started" in posts[0]["content"]
-        assert "sess-abc" in posts[0]["content"]
+        assert UUID_A[:8] in posts[0]["content"]
 
     async def test_on_session_start_unknown_task_id(
         self, fake_bot, fake_zellij, in_memory_db
@@ -602,7 +623,7 @@ class TestTaskRegistry:
         """spawn_task on zellij failure marks task as crashed and re-raises."""
         from bridge.zellij import ZellijSpawnError
 
-        async def mock_spawn_task(cwd: str, env: dict[str, str], pane_name: str, extra_argv: list[str] | None = None) -> str:
+        async def mock_spawn_task(cwd: str, pane_name: str, layout_path: str) -> str:
             raise ZellijSpawnError("Could not resolve pane id")
 
         monkeypatch.setattr(fake_zellij, "spawn_task", mock_spawn_task)
@@ -636,7 +657,7 @@ class TestTaskRegistry:
         await registry.load_from_db()
 
         body = {
-            "session_id": "sess-abc123",
+            "session_id": UUID_A,
             "transcript_path": "/path/to/transcript",
             "matcher": "startup",
             "env_passthrough": {"CC_DISCORD_TASK_ID": "task-123"},
@@ -658,7 +679,7 @@ class TestTaskRegistry:
             999,
             "/tmp",
             "running",
-            current_claude_session_id="sess-old",
+            current_claude_session_id=UUID_A,
             now=now,
         )
 
@@ -666,10 +687,10 @@ class TestTaskRegistry:
         await registry.load_from_db()
 
         # Verify old session id is indexed
-        assert registry.get_by_session_id("sess-old") is not None
+        assert registry.get_by_session_id(UUID_A) is not None
 
         body = {
-            "session_id": "sess-new123",
+            "session_id": UUID_B,
             "transcript_path": "/path/to/transcript2",
             "matcher": "clear",
             "env_passthrough": {"CC_DISCORD_TASK_ID": "task-123"},
@@ -679,19 +700,19 @@ class TestTaskRegistry:
         # Verify rebind
         task = registry.get_by_task_id("task-123")
         assert task is not None
-        assert task.current_claude_session_id == "sess-new123"
+        assert task.current_claude_session_id == UUID_B
         assert task.current_transcript_path == "/path/to/transcript2"
         assert task.status == "running"  # Status unchanged
 
         # Verify session_id index updated
-        assert registry.get_by_session_id("sess-old") is None
-        assert registry.get_by_session_id("sess-new123") is not None
+        assert registry.get_by_session_id(UUID_A) is None
+        assert registry.get_by_session_id(UUID_B) is not None
 
         # Verify notice
         posts = fake_bot.get_post_calls()
         assert len(posts) == 1
         assert "🧹 Context cleared" in posts[0]["content"]
-        assert "sess-new" in posts[0]["content"]
+        assert UUID_B[:8] in posts[0]["content"]
 
     async def test_on_session_start_matcher_compact(
         self, fake_bot, fake_zellij, in_memory_db
@@ -704,7 +725,7 @@ class TestTaskRegistry:
             999,
             "/tmp",
             "running",
-            current_claude_session_id="sess-old",
+            current_claude_session_id=UUID_A,
             now=now,
         )
 
@@ -712,7 +733,7 @@ class TestTaskRegistry:
         await registry.load_from_db()
 
         body = {
-            "session_id": "sess-new456",
+            "session_id": UUID_C,
             "transcript_path": "/path/to/transcript3",
             "matcher": "compact",
             "env_passthrough": {"CC_DISCORD_TASK_ID": "task-123"},
@@ -722,7 +743,7 @@ class TestTaskRegistry:
         # Verify rebind
         task = registry.get_by_task_id("task-123")
         assert task is not None
-        assert task.current_claude_session_id == "sess-new456"
+        assert task.current_claude_session_id == UUID_C
 
         # Verify notice
         posts = fake_bot.get_post_calls()
@@ -740,7 +761,7 @@ class TestTaskRegistry:
             999,
             "/tmp",
             "running",
-            current_claude_session_id="sess-old",
+            current_claude_session_id=UUID_A,
             now=now,
         )
 
@@ -748,7 +769,7 @@ class TestTaskRegistry:
         await registry.load_from_db()
 
         body = {
-            "session_id": "sess-resumed789",
+            "session_id": UUID_D,
             "transcript_path": "/path/to/transcript4",
             "matcher": "resume",
             "env_passthrough": {"CC_DISCORD_TASK_ID": "task-123"},
@@ -758,7 +779,7 @@ class TestTaskRegistry:
         # Verify rebind
         task = registry.get_by_task_id("task-123")
         assert task is not None
-        assert task.current_claude_session_id == "sess-resumed789"
+        assert task.current_claude_session_id == UUID_D
 
         # Verify NO notice
         posts = fake_bot.get_post_calls()
@@ -782,7 +803,7 @@ class TestTaskRegistry:
         await registry.load_from_db()
 
         body = {
-            "session_id": "sess-unknown",
+            "session_id": UUID_E,
             "transcript_path": "/path/to/transcript",
             "matcher": "weird_matcher",
             "env_passthrough": {"CC_DISCORD_TASK_ID": "task-123"},
@@ -1222,8 +1243,19 @@ class FakeAuthor:
 
 @dataclass
 class FakeAttachment:
-    """Minimal fake attachment for maybe_route_message tests."""
+    """Minimal fake attachment for maybe_route_message tests.
+
+    Attachments are now downloaded to disk via `att.read()` and relayed to the
+    pane as `[attached: <path>]` (image relay IS supported now — the old
+    "not yet supported" placeholder is gone), so the fake provides a filename
+    and an async read() returning bytes.
+    """
     url: str = "http://example.com/image.png"
+    filename: str = "image.png"
+    data: bytes = b"\x89PNG\r\n\x1a\n"
+
+    async def read(self) -> bytes:
+        return self.data
 
 
 @dataclass
@@ -1340,10 +1372,13 @@ class TestMaybeRouteMessage:
         assert result is True
         assert len(write_calls) == 0  # No write to pane
 
-    async def test_maybe_route_message_image_placeholder(
+    async def test_maybe_route_message_image_relays_saved_path(
         self, fake_bot, fake_zellij, in_memory_db, monkeypatch
     ) -> None:
-        """maybe_route_message writes placeholder for message with attachments but no content."""
+        """maybe_route_message saves an attachment-only message to disk and
+        relays its path to the pane as `[attached: <path>]` so claude can Read
+        it. (Image relay is supported now — the old "not yet supported"
+        placeholder was replaced by the download-and-relay path.)"""
         task_id = "task-ghi"
         thread_id = 8000
         pane_id = "pane_3"
@@ -1376,7 +1411,9 @@ class TestMaybeRouteMessage:
 
         assert result is True
         assert len(write_calls) == 1
-        assert "(image attached — image relay not yet supported)" in write_calls[0]["text"]
+        # The relayed text carries the saved file path so claude can Read it.
+        assert "[attached:" in write_calls[0]["text"]
+        assert "image.png" in write_calls[0]["text"]
 
 
 @pytest.mark.asyncio
@@ -1846,10 +1883,10 @@ class TestTaskRegistryPhase3:
         spawn_calls = []
 
         async def mock_spawn_task(
-            cwd: str, env: dict, pane_name: str, extra_argv: list | None = None
+            cwd: str, pane_name: str, layout_path: str
         ) -> str:
             spawn_calls.append(
-                {"cwd": cwd, "env": env, "pane_name": pane_name, "extra_argv": extra_argv}
+                {"cwd": cwd, "pane_name": pane_name, "layout_path": layout_path}
             )
             return "terminal_2"
 
@@ -1858,13 +1895,16 @@ class TestTaskRegistryPhase3:
 
         task = await registry.restart_task("task-123")
 
-        # Should have spawned new pane with extra_argv
+        # Should have spawned new pane; the claude argv (incl. --settings and
+        # --resume <session_id>) is now baked into the generated KDL layout file
+        # rather than passed as extra_argv.
         assert len(spawn_calls) == 1
         assert spawn_calls[0]["cwd"] == "/tmp"
-        # extra_argv now includes both --settings and --resume
-        assert "--settings" in spawn_calls[0]["extra_argv"]
-        assert "--resume" in spawn_calls[0]["extra_argv"]
-        assert "sess-abc" in spawn_calls[0]["extra_argv"]
+        from pathlib import Path
+        layout = Path(spawn_calls[0]["layout_path"]).read_text()
+        assert "--settings" in layout
+        assert "--resume" in layout
+        assert "sess-abc" in layout
 
         # Task pane should be updated
         assert task.zellij_pane_id == "terminal_2"
@@ -2862,10 +2902,26 @@ async def test_on_notification_ask_user_question(in_memory_db, tmp_path):
     registry._PRE_PROMPT_FLUSH_SECS = 0.0
     await registry.load_from_db()
 
-    # Trigger notification (returns immediately, spawns handler task)
-    await registry._on_notification({
+    # The question/options now arrive via the PreToolUse hook, which carries
+    # the full structured tool_input — `_on_pre_tool_use` dispatches the
+    # AskUserQuestion handler. (The plain Notification path no longer reads the
+    # transcript to reconstruct the question; it only posts a generic
+    # waiting-for-input message for free-text stalls.)
+    await registry._on_pre_tool_use({
         "session_id": "sess-tui-1",
-        "transcript_path": str(transcript_path),
+        "tool_name": "AskUserQuestion",
+        "tool_use_id": "toolu_ask",
+        "tool_input": {
+            "questions": [
+                {
+                    "question": "Which option?",
+                    "options": [
+                        {"label": "A", "description": "Option A"},
+                        {"label": "B", "description": "Option B"},
+                    ],
+                }
+            ]
+        },
     })
 
     # Brief wait for handler to register the pending TUI
@@ -2888,12 +2944,13 @@ async def test_on_notification_ask_user_question(in_memory_db, tmp_path):
     assert handler_task is not None
     await handler_task
 
-    # Single-select dispatch: digit + Tab (advance), then final Enter to
-    # submit. write_to_pane is NOT used for reaction-sourced answers.
+    # Single-select dispatch: ONLY the option digit (the v2.1.x TUI
+    # auto-advances on single-select, so no Tab is sent), then a final Enter
+    # to submit. write_to_pane is NOT used for reaction-sourced answers.
     assert fake_zellij._write_calls == []
     assert len(fake_zellij._send_keys_calls) == 2
     assert fake_zellij._send_keys_calls[0]["pane_id"] == "pane_1"
-    assert fake_zellij._send_keys_calls[0]["bytes"] == [ord("1"), 9]
+    assert fake_zellij._send_keys_calls[0]["bytes"] == [ord("1")]
     assert fake_zellij._send_keys_calls[1]["bytes"] == [13]
 
 
@@ -2947,10 +3004,15 @@ async def test_on_notification_exit_plan_mode(in_memory_db, tmp_path):
     registry._PRE_PROMPT_FLUSH_SECS = 0.0
     await registry.load_from_db()
 
-    # Trigger notification (returns immediately, spawns handler task)
-    await registry._on_notification({
+    # The plan now arrives via the PreToolUse hook, which carries the full
+    # structured tool_input — `_on_pre_tool_use` dispatches the ExitPlanMode
+    # handler. (The plain Notification path no longer reconstructs the plan
+    # from the transcript.)
+    await registry._on_pre_tool_use({
         "session_id": "sess-tui-2",
-        "transcript_path": str(transcript_path),
+        "tool_name": "ExitPlanMode",
+        "tool_use_id": "toolu_exit",
+        "tool_input": {"plan": "## Step 1\n## Step 2"},
     })
 
     # Brief wait for handler to register the pending TUI
@@ -3300,28 +3362,32 @@ async def test_race_cancel_before_request_registers(in_memory_db):
 class TestTaskSettingsIntegration:
     """Tests for task-scoped settings file integration with spawn/kill/restart."""
 
-    async def test_spawn_task_passes_settings_file_via_extra_argv(
+    async def test_spawn_task_bakes_settings_file_into_layout(
         self, fake_bot, fake_zellij, in_memory_db, monkeypatch, tmp_path
     ) -> None:
-        """spawn_task passes settings file to zellij via extra_argv."""
+        """spawn_task bakes the per-task settings file path into the generated
+        KDL layout. The claude argv (incl. `--settings <path>`) is no longer
+        passed to zellij.spawn_task as extra_argv — it's written into the
+        layout the spawned pane sources from. The test's concern (the settings
+        file reaches the spawned claude session) is preserved."""
         from bridge import tasks as tasks_module
-        
+
         # Replace both functions to use a test directory
         settings_dir = tmp_path / "settings"
-        
+
         original_write = tasks_module._write_task_settings
         original_cleanup = tasks_module._cleanup_task_settings
-        
+
         def patched_write(task_id: str, *, settings_dir_param=None, hooks_dir=None):
             return original_write(
                 task_id,
                 settings_dir=settings_dir,
                 hooks_dir=hooks_dir or tasks_module.HOOKS_DIR
             )
-        
+
         def patched_cleanup(task_id: str, *, settings_dir_param=None):
             return original_cleanup(task_id, settings_dir=settings_dir)
-        
+
         monkeypatch.setattr(tasks_module, "_write_task_settings", patched_write)
         monkeypatch.setattr(tasks_module, "_cleanup_task_settings", patched_cleanup)
 
@@ -3329,11 +3395,10 @@ class TestTaskSettingsIntegration:
 
         async def mock_spawn_task(
             cwd: str,
-            env: dict[str, str],
             pane_name: str,
-            extra_argv: list[str] | None = None,
+            layout_path: str,
         ) -> str:
-            captured_args["extra_argv"] = extra_argv
+            captured_args["layout_path"] = layout_path
             return "terminal_1"
 
         monkeypatch.setattr(fake_zellij, "spawn_task", mock_spawn_task)
@@ -3341,11 +3406,13 @@ class TestTaskSettingsIntegration:
         registry = TaskRegistry(in_memory_db, fake_bot, fake_zellij)
         task = await registry.spawn_task("/tmp")
 
-        # Verify extra_argv includes --settings
-        assert captured_args["extra_argv"] is not None
-        assert len(captured_args["extra_argv"]) >= 2
-        assert captured_args["extra_argv"][0] == "--settings"
-        assert captured_args["extra_argv"][1].endswith(f"{task.task_id}.json")
+        # Verify the generated layout carries --settings and the per-task
+        # settings file path.
+        assert captured_args.get("layout_path") is not None
+        from pathlib import Path
+        layout = Path(captured_args["layout_path"]).read_text()
+        assert "--settings" in layout
+        assert f"{task.task_id}.json" in layout
 
     async def test_kill_task_cleans_up_settings_file(
         self, fake_bot, fake_zellij, in_memory_db, monkeypatch, tmp_path
@@ -3373,9 +3440,8 @@ class TestTaskSettingsIntegration:
 
         async def mock_spawn_task(
             cwd: str,
-            env: dict[str, str],
             pane_name: str,
-            extra_argv: list[str] | None = None,
+            layout_path: str,
         ) -> str:
             return "terminal_1"
 
@@ -3420,9 +3486,8 @@ class TestTaskSettingsIntegration:
 
         async def mock_spawn_task(
             cwd: str,
-            env: dict[str, str],
             pane_name: str,
-            extra_argv: list[str] | None = None,
+            layout_path: str,
         ) -> str:
             return "terminal_1"
 
@@ -3467,9 +3532,8 @@ class TestTaskSettingsIntegration:
 
         async def mock_spawn_task(
             cwd: str,
-            env: dict[str, str],
             pane_name: str,
-            extra_argv: list[str] | None = None,
+            layout_path: str,
         ) -> str:
             return "terminal_1"
 
@@ -3480,7 +3544,7 @@ class TestTaskSettingsIntegration:
 
         # Simulate SessionStart to set session_id
         await registry._on_session_start({
-            "session_id": "sess-test-123",
+            "session_id": UUID_A,
             "transcript_path": "/tmp/transcript.md",
             "env_passthrough": {"CC_DISCORD_TASK_ID": task.task_id},
         })
@@ -3490,7 +3554,7 @@ class TestTaskSettingsIntegration:
         assert settings_file.exists()
 
         # Trigger SessionEnd event
-        await registry._on_session_end({"session_id": "sess-test-123"})
+        await registry._on_session_end({"session_id": UUID_A})
 
         # Verify settings file was removed
         assert not settings_file.exists()
@@ -3523,9 +3587,8 @@ class TestTaskSettingsIntegration:
         # Mock spawn_task to raise ZellijError
         async def mock_spawn_task(
             cwd: str,
-            env: dict[str, str],
             pane_name: str,
-            extra_argv: list[str] | None = None,
+            layout_path: str,
         ) -> str:
             raise ZellijError("spawn failed")
 
@@ -3653,10 +3716,10 @@ class TestTaskSettingsIntegration:
 async def test_on_notification_ask_user_question_three_questions(in_memory_db, tmp_path):
     """Regression for the 'third question always picks the wrong number' bug.
 
-    Each single-select answer must dispatch `digit + Tab` (advance) rather
-    than `digit + Enter`, then one final Enter to submit the whole form.
-    With Enter-to-advance, the trailing per-question Enter raced the
-    final-submit Enter and captured the wrong selection for the last Q.
+    Each single-select answer must dispatch ONLY the option digit (the v2.1.x
+    TUI auto-advances on single-select, so sending a Tab too would advance
+    twice and silently skip the next question), then one final Enter to submit
+    the whole form.
     """
     from bridge.approvals import ApprovalRouter
     import json
@@ -3708,9 +3771,13 @@ async def test_on_notification_ask_user_question_three_questions(in_memory_db, t
     registry._PRE_PROMPT_FLUSH_SECS = 0.0
     await registry.load_from_db()
 
-    await registry._on_notification({
+    # The questions now arrive via the PreToolUse hook (full structured
+    # tool_input) — `_on_pre_tool_use` dispatches the AskUserQuestion handler.
+    await registry._on_pre_tool_use({
         "session_id": "sess-3q",
-        "transcript_path": str(transcript_path),
+        "tool_name": "AskUserQuestion",
+        "tool_use_id": "toolu_ask_three",
+        "tool_input": {"questions": questions},
     })
 
     handler_task = registry._tui_handler_tasks.get("task-tui-3q")
@@ -3739,15 +3806,15 @@ async def test_on_notification_ask_user_question_three_questions(in_memory_db, t
     # write_to_pane should be untouched for reaction-sourced answers.
     assert fake_zellij._write_calls == []
 
-    # Expected sequence:
-    #   Q1: ord("1"), 9  (digit + Tab)
-    #   Q2: ord("2"), 9
-    #   Q3: ord("3"), 9
-    #   final: 13       (Enter submits the whole form)
+    # Expected sequence (single-select auto-advances, so digit-only per Q):
+    #   Q1: ord("1")  (digit only — TUI auto-advances)
+    #   Q2: ord("2")
+    #   Q3: ord("3")
+    #   final: 13     (Enter submits the whole form)
     assert len(fake_zellij._send_keys_calls) == 4
-    assert fake_zellij._send_keys_calls[0]["bytes"] == [ord("1"), 9]
-    assert fake_zellij._send_keys_calls[1]["bytes"] == [ord("2"), 9]
-    assert fake_zellij._send_keys_calls[2]["bytes"] == [ord("3"), 9]
+    assert fake_zellij._send_keys_calls[0]["bytes"] == [ord("1")]
+    assert fake_zellij._send_keys_calls[1]["bytes"] == [ord("2")]
+    assert fake_zellij._send_keys_calls[2]["bytes"] == [ord("3")]
     assert fake_zellij._send_keys_calls[3]["bytes"] == [13]
 
 

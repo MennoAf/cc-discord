@@ -25,7 +25,6 @@ from bridge.tasks import TaskRegistry, _RollingToolIndicator
 from bridge.verbosity import (
     DEFAULT_MODE,
     VALID_MODES,
-    VerbosityPolicy,
     policy_for,
 )
 from tests.fakes import FakeBot, FakeZellij
@@ -364,9 +363,8 @@ class TestOnPostToolUseGating:
                 "tool_input": {"id": "1", "subject": "do thing"},
                 "tool_response": {},
             })
-            scheduled = registry._task_list_post_tasks.get("task-x") is not None \
-                if hasattr(registry, "_task_list_post_tasks") else None
-            # Fallback assertion via the state being updated:
+            # Assert via the state being updated (the debounced post task is
+            # internal; the observable effect is task_list_state).
             task = registry.get_by_task_id("task-x")
             assert "1" in task.task_list_state, f"mode={mode}"
             # Clean DB between iterations.

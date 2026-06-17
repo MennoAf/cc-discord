@@ -1134,7 +1134,9 @@ class TestHookEvent:
             "/v1/hook/event",
             json={
                 "hook_event_name": "SessionStart",
-                "session_id": "sess-abc",
+                # SessionStart now validates session_id as a UUID (production
+                # rejects non-UUID shapes), so use a real UUID here.
+                "session_id": "11111111-1111-4111-8111-111111111111",
                 "cwd": "/tmp",
                 "transcript_path": "/path",
                 "env_passthrough": {"CC_DISCORD_TASK_ID": "task-123"},

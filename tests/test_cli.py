@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 from click.testing import CliRunner
 
 from bridge.cli import cli
+from bridge.cli import ZELLIJ_SESSION_NAME
 from bridge.secrets import Secrets, write_secrets
 
 
@@ -461,14 +462,21 @@ class TestServeCommand:
             if cmd[0] == "zellij" and "list-sessions" in cmd:
                 result = MagicMock()
                 result.returncode = 0
-                result.stdout = "bridge\nother\n"
+                # list-sessions output must contain the configured session name
+                # for check 7 to report it running.
+                result.stdout = f"{ZELLIJ_SESSION_NAME}\nother\n"
                 return result
             elif cmd[0] == "zellij":
                 result = MagicMock()
                 result.returncode = 0
                 result.stdout = "zellij 0.40.1\n"
                 return result
-            return None
+            # Every other subprocess the doctor runs (e.g. `which claude`)
+            # must return a real result object, or `.returncode` blows up.
+            result = MagicMock()
+            result.returncode = 0
+            result.stdout = "/usr/local/bin/claude\n"
+            return result
 
         mock_response = MagicMock()
         mock_response.status = 200
@@ -479,7 +487,8 @@ class TestServeCommand:
                 runner = CliRunner()
                 result = runner.invoke(cli, ["doctor"])
 
-        assert "[ok] bridge zellij session" in result.output
+        # Check 7 reports the bridge zellij session as running.
+        assert f"[ok] zellij session `{ZELLIJ_SESSION_NAME}` — running" in result.output
 
     def test_doctor_bridge_session_not_running(self, tmp_path: Path, monkeypatch) -> None:
         """doctor warns when bridge zellij session is not running."""
@@ -495,6 +504,7 @@ class TestServeCommand:
             if cmd[0] == "zellij" and "list-sessions" in cmd:
                 result = MagicMock()
                 result.returncode = 0
+                # No configured session name present → check 7 warns.
                 result.stdout = "other\n"
                 return result
             elif cmd[0] == "zellij":
@@ -502,7 +512,12 @@ class TestServeCommand:
                 result.returncode = 0
                 result.stdout = "zellij 0.40.1\n"
                 return result
-            return None
+            # Every other subprocess the doctor runs (e.g. `which claude`)
+            # must return a real result object, or `.returncode` blows up.
+            result = MagicMock()
+            result.returncode = 0
+            result.stdout = "/usr/local/bin/claude\n"
+            return result
 
         mock_response = MagicMock()
         mock_response.status = 200
@@ -513,7 +528,8 @@ class TestServeCommand:
                 runner = CliRunner()
                 result = runner.invoke(cli, ["doctor"])
 
-        assert "[warn] bridge zellij session" in result.output
+        # Check 7 warns that the bridge zellij session is not running yet.
+        assert f"[warn] zellij session `{ZELLIJ_SESSION_NAME}` — not running yet" in result.output
 
     def test_doctor_task_settings_dir_writable(self, tmp_path: Path, monkeypatch) -> None:
         """doctor reports ok when task-settings dir is writable."""
