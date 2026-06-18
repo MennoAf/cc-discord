@@ -212,9 +212,12 @@ _OTHER_COMMANDS = frozenset({
 # git read-only subcommands; any other git subcommand is a mutating `vcs` op.
 _GIT_READ_SUBCOMMANDS = frozenset({
     "status", "log", "diff", "show", "blame", "reflog", "shortlog", "describe",
-    "rev-parse", "ls-files", "ls-remote", "ls-tree", "cat-file", "whatchanged",
+    "rev-parse", "ls-files", "ls-tree", "cat-file", "whatchanged",
     "grep", "fsck", "count-objects", "var", "help", "version",
 })
+# NB: `ls-remote` is deliberately NOT a read subcommand — it contacts the network
+# (and the URL is arbitrary: `git ls-remote https://attacker/…`), so it must never
+# classify as read. It falls through to `vcs`.
 
 # Benign command wrappers — strip them and classify what they actually run.
 _WRAPPERS = frozenset({
@@ -232,12 +235,15 @@ _DURATION_RE = re.compile(r"^\d+(\.\d+)?[smhd]?$")     # timeout/sleep arg, e.g.
 # file — and writes to /dev/null are treated as no-ops below.
 _REDIRECT_RE = re.compile(r"\d*>>?\s*([^\s&|;>]+)")
 _REDIRECT_NOOP_TARGETS = frozenset({"/dev/null"})
-# Command substitution: $(...) and `...`. Inner commands are classified too — a
-# read command can hide a `$(rm -rf x)` in an argument.
-_SUBST_RE = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
-# Split a command line into sequenced/piped segments. NB: bare `&` is NOT a
-# splitter — it would shred fd-dup redirects like `2>&1`; `&&` is handled first.
-_SEGMENT_SPLIT_RE = re.compile(r"\|\||&&|[|;\n]")
+# Command substitution: $(...), `...`, and process substitution <(...) / >(...).
+# Inner commands are classified too — a read command can hide a `$(rm -rf x)` or
+# `<(rm -rf x)` in an argument.
+_SUBST_RE = re.compile(r"\$\(([^()]*)\)|`([^`]*)`|[<>]\(([^()]*)\)")
+# Split a command line into sequenced/piped/backgrounded segments. A bare `&`
+# (background operator) IS a splitter — `cmd1 & cmd2` runs both — but NOT when
+# it's part of `&&` or an fd-dup redirect (`2>&1`, `>&2`, `&>file`): the
+# lookarounds exclude any `&` adjacent to `>` or another `&`.
+_SEGMENT_SPLIT_RE = re.compile(r"\|\||&&|(?<![>&])&(?![>&])|[|;\n]")
 # git global options that consume a SEPARATE following value (so we skip both
 # when hunting for the subcommand): `git -C /path status` is still a read.
 _GIT_VALUE_OPTS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"})
@@ -245,7 +251,22 @@ _GIT_VALUE_OPTS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespac
 # Dangerous flags that flip an otherwise-read tool into a mutation/other.
 _FIND_WRITE_FLAGS = frozenset({"-delete", "-fprint", "-fprintf", "-fls"})
 _FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
-_SED_INPLACE = ("-i", "--in-place")
+# sed is not merely a stream editor: its script can WRITE files (`w`/`W` commands,
+# `s///w` flag) and EXECUTE shell (GNU `e` command, `s///e` flag) with NO -i flag.
+# So sed is classified read ONLY when its script is provably free of those actions.
+# _SED_S_FLAGS_RE matches an `s`/`y` command with an arbitrary single-char delimiter
+# and captures its trailing flags (so `s/word/x/` — w inside the pattern — is benign,
+# but `s/a/b/e` and `s/x/y/w f` are not).
+_SED_S_FLAGS_RE = re.compile(
+    r"(?<![A-Za-z0-9])s([^\sA-Za-z0-9\\])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1([A-Za-z0-9]*)",
+    re.DOTALL,
+)
+# _SED_CMD_RE matches a w/W/e command in command position — start or separator,
+# past any address (line no., `$`, `/regex/`, range, `!`) — so addresses like
+# `/where/d` don't false-trigger on the `w`.
+_SED_CMD_RE = re.compile(
+    r"(?:^|[;{}\n])\s*(?:[0-9]+|\$|/(?:\\.|[^/])*/|,|!|\s)*([ewW])(?![A-Za-z0-9])"
+)
 
 
 def _has_file_redirect(segment: str) -> bool:
@@ -332,7 +353,7 @@ def _classify_command(cmd: str, args: list[str]) -> str:
             return "write"
         return "read"
     if cmd == "sed":
-        return "write" if any(a == "-i" or a.startswith(_SED_INPLACE) for a in args) else "read"
+        return _classify_sed(args)
 
     if cmd in _READ_COMMANDS:
         return "read"
@@ -351,6 +372,97 @@ def _classify_git(args: list[str]) -> str:
             continue
         return "read" if a in _GIT_READ_SUBCOMMANDS else "vcs"
     return "read"  # bare `git` prints help
+
+
+def _sed_script_action(script: str) -> str | None:
+    """'other' if a sed script can EXEC (e), 'write' if it WRITES (w/W), else None."""
+    risk: str | None = None
+    for m in _SED_S_FLAGS_RE.finditer(script):
+        flags = m.group(2)
+        if "e" in flags:
+            risk = _max_category(risk, "other")
+        if "w" in flags:
+            risk = _max_category(risk, "write")
+    for m in _SED_CMD_RE.finditer(script):
+        risk = _max_category(risk, "other" if m.group(1) == "e" else "write")
+    return risk
+
+
+def _classify_sed(args: list[str]) -> str:
+    """sed is read ONLY if its script provably can't write (`w`/`W`) or exec (`e`).
+
+    -i/--in-place → write; an external `-f` script (contents unseen) → other (can't
+    prove benign); inline scripts (positional or -e/--expression) are scanned for
+    the w/W/e actions. Highest severity wins; nothing dangerous → read.
+
+    Short options cluster the GNU way — `-ne'w f'` is `-n -e 'w f'`, `-nf x` is
+    `-n -f x` — so the option-taking flags (e/f, plus the i-suffix and l-arg) are
+    parsed *out of* clusters. A hidden `-e`/`-f` buried in a cluster must never be
+    mistaken for a benign flag, or a write/exec script leaks in as `read`.
+    """
+    inplace = external = saw_script = False
+    scripts: list[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":  # end of options; the rest are file operands
+            i += 1
+            continue
+        if a.startswith("--"):  # long options
+            if a == "--in-place" or a.startswith("--in-place="):
+                inplace = True
+            elif a == "--expression" and i + 1 < len(args):
+                scripts.append(args[i + 1])
+                saw_script = True
+                i += 2
+                continue
+            elif a.startswith("--expression="):
+                scripts.append(a.split("=", 1)[1])
+                saw_script = True
+            elif a == "--file" and i + 1 < len(args):
+                external = True
+                i += 2
+                continue
+            elif a.startswith("--file="):
+                external = True
+            # else: --quiet/--silent/--null-data/--regexp-extended/--sandbox/… benign
+            i += 1
+            continue
+        if a.startswith("-") and len(a) > 1:  # single-dash short cluster
+            consumed_next = False
+            j = 1
+            while j < len(a):
+                c, rest = a[j], a[j + 1 :]
+                if c == "e":  # expression: rest of the cluster, else the next arg
+                    if rest:
+                        scripts.append(rest)
+                    elif i + 1 < len(args):
+                        scripts.append(args[i + 1])
+                        consumed_next = True
+                    saw_script = True
+                    break
+                if c == "f":  # external script file — contents unseen → conservative
+                    external = True
+                    consumed_next = not rest and i + 1 < len(args)
+                    break
+                if c == "i":  # in-place; any rest is the backup suffix, not a flag
+                    inplace = True
+                    break
+                if c == "l":  # -l N (line-wrap length) takes an arg
+                    consumed_next = not rest and i + 1 < len(args)
+                    break
+                j += 1  # n/s/z/E/r/u and unknowns: benign no-arg flags, keep scanning
+            i += 2 if consumed_next else 1
+            continue
+        if not saw_script and not external:  # first bare operand is the script
+            scripts.append(a)
+            saw_script = True
+        i += 1
+    risks = ["other"] if external else []
+    risks += [r for s in scripts if (r := _sed_script_action(s))]
+    if inplace:
+        risks.append("write")
+    return _max_category(*risks)
 
 
 def _max_category(*cats: str | None) -> str:
@@ -372,10 +484,10 @@ def classify_bash_command(command: str) -> str:
     if not command or not command.strip():
         return "other"
     parts = [p for p in _SEGMENT_SPLIT_RE.split(command) if p and p.strip()]
-    # Also classify anything inside $(...) / backticks — a read command can hide
-    # a mutation in an argument.
+    # Also classify anything inside $(...) / backticks / process substitution
+    # <(...) >(...) — a read command can hide a mutation in an argument.
     for m in _SUBST_RE.finditer(command):
-        inner = m.group(1) or m.group(2)
+        inner = m.group(1) or m.group(2) or m.group(3)
         if inner and inner.strip():
             parts.append(inner)
     if not parts:
