@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import time
 
 import pytest
@@ -22,6 +23,7 @@ from bridge.weft import (
     _RECOMMENDATION_TO_TIER,
     WeftCalibrationClient,
     _load_weft_config,
+    _load_weft_stdio_config,
     decision_to_outcome,
     is_promotion_expired,
     summarize_tool_input,
@@ -1573,3 +1575,143 @@ async def test_single_deny_demotes_an_always_tool(tmp_path):
     assert any(d["action"] == "Read" for d in recorder.demoted)  # single-deny demote
     assert await state.get_promoted_at(conn, "Read") is None  # promotion cleared
     await state.close_db(conn)
+
+
+# --------------------------------------------------------------------------- #
+# stdio transport — a real fake MCP subprocess over newline-delimited JSON-RPC
+# (Brandon WSL2 Finding 4: a local stdio Weft must reach the tee, not no-op).
+# --------------------------------------------------------------------------- #
+
+# A minimal MCP stdio server: answers initialize + tools/call over stdin/stdout.
+# Echoes the received tool name + arguments into structuredContent (so a test can
+# assert the request round-tripped) and merges FAKE_WEFT_EXTRA on top. Knobs via
+# env: FAKE_WEFT_EXTRA (json merged into the payload), FAKE_WEFT_NOISE=1 (emit a
+# server notification + a non-JSON log line on stdout before the response, to
+# prove the client skips them), FAKE_WEFT_DIE=1 (exit immediately → EOF).
+_FAKE_STDIO_SERVER = r"""
+import sys, json, os
+
+if os.environ.get("FAKE_WEFT_DIE") == "1":
+    sys.exit(0)
+extra = json.loads(os.environ.get("FAKE_WEFT_EXTRA", "{}"))
+noise = os.environ.get("FAKE_WEFT_NOISE") == "1"
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid,
+                          "result": {"protocolVersion": "2025-06-18", "capabilities": {}}}),
+              flush=True)
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        payload = {"tool": params.get("name"), "arguments": params.get("arguments")}
+        payload.update(extra)
+        if noise:
+            print(json.dumps({"jsonrpc": "2.0", "method": "notifications/message",
+                              "params": {"level": "info"}}), flush=True)
+            print("non-json log noise on stdout", flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": mid,
+                          "result": {"structuredContent": payload,
+                                     "content": [{"type": "text", "text": json.dumps(payload)}]}}),
+              flush=True)
+"""
+
+
+def _stdio_client(tmp_path, *, extra=None, noise=False, die=False, bad=False):
+    """Build a stdio WeftCalibrationClient wired to the fake MCP server above."""
+    script = tmp_path / "fake_weft_stdio.py"
+    script.write_text(_FAKE_STDIO_SERVER)
+    env = {}
+    if extra is not None:
+        env["FAKE_WEFT_EXTRA"] = json.dumps(extra)
+    if noise:
+        env["FAKE_WEFT_NOISE"] = "1"
+    if die:
+        env["FAKE_WEFT_DIE"] = "1"
+    command = "/nonexistent/weft-binary" if bad else sys.executable
+    return WeftCalibrationClient(
+        transport="stdio",
+        command=command,
+        args=[str(script)],
+        env=env,
+        project="untitled_app_goose",
+        timeout=10.0,
+    )
+
+
+def test_load_weft_stdio_config_parses_command(monkeypatch, tmp_path):
+    monkeypatch.delenv(weft.WEFT_MCP_URL_ENV, raising=False)
+    monkeypatch.delenv(weft.WEFT_MCP_TOKEN_ENV, raising=False)
+    cfg = tmp_path / ".claude.json"
+    cfg.write_text(json.dumps({
+        "mcpServers": {"weft": {
+            "command": "uv",
+            "args": ["run", "weft-mcp"],
+            "env": {"WEFT_DB": "postgres://x"},
+        }}
+    }))
+    monkeypatch.setattr(weft, "_GLOBAL_CLAUDE_CONFIG", cfg)
+    assert _load_weft_stdio_config() == ("uv", ["run", "weft-mcp"], {"WEFT_DB": "postgres://x"})
+
+
+def test_from_env_or_config_falls_back_to_stdio(monkeypatch, tmp_path):
+    """No HTTP url anywhere, but a stdio `weft` command → a stdio client (not None)."""
+    monkeypatch.delenv(weft.WEFT_MCP_URL_ENV, raising=False)
+    monkeypatch.delenv(weft.WEFT_MCP_TOKEN_ENV, raising=False)
+    cfg = tmp_path / ".claude.json"
+    cfg.write_text(json.dumps({"mcpServers": {"weft": {"command": "weft-mcp", "args": []}}}))
+    monkeypatch.setattr(weft, "_GLOBAL_CLAUDE_CONFIG", cfg)
+    client = WeftCalibrationClient.from_env_or_config()
+    assert client is not None
+    assert client._transport == "stdio"
+    assert client._command == "weft-mcp"
+
+
+async def test_stdio_autonomy_check_roundtrips(tmp_path):
+    client = _stdio_client(tmp_path, extra={"tier": "always", "permitted": True})
+    result = await client.autonomy_check("Bash")
+    assert result is not None
+    assert result["tier"] == "always"
+    assert result["permitted"] is True
+    assert result["tool"] == "weft_autonomy_check"        # request reached the server
+    assert result["arguments"] == {"action": "Bash"}      # with the right args
+
+
+async def test_stdio_calibrate_roundtrips(tmp_path):
+    client = _stdio_client(tmp_path, extra={"success": True,
+                                            "tier_evaluation": {"recommendation": "promote"}})
+    payload = await client.calibrate(
+        action_category="Bash:write", action_description="Bash: rm -rf x", outcome="rejected"
+    )
+    assert payload is not None
+    assert payload["tier_evaluation"]["recommendation"] == "promote"
+    assert payload["arguments"]["action_category"] == "Bash:write"
+    assert payload["arguments"]["outcome"] == "rejected"
+
+
+async def test_stdio_skips_notifications_and_log_noise(tmp_path):
+    """A server notification + a non-JSON log line on stdout before the response
+    must not derail the read — the client waits for the matching id."""
+    client = _stdio_client(tmp_path, extra={"tier": "earned"}, noise=True)
+    result = await client.autonomy_check("Read")
+    assert result is not None and result["tier"] == "earned"
+
+
+async def test_stdio_best_effort_on_dead_server(tmp_path):
+    """Server exits immediately (EOF before any reply) → None, never raises."""
+    client = _stdio_client(tmp_path, die=True)
+    assert await client.autonomy_check("Bash") is None
+
+
+async def test_stdio_best_effort_on_unspawnable_command(tmp_path):
+    """A bad command (spawn raises) is swallowed → None, never raises."""
+    client = _stdio_client(tmp_path, bad=True)
+    assert await client.calibrate(
+        action_category="Bash", action_description="x", outcome="approved"
+    ) is None

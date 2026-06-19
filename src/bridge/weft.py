@@ -23,6 +23,7 @@ This mirrors the established Weft dispatch-chain idiom (best-effort, never raise
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -117,6 +118,26 @@ def _load_weft_config() -> tuple[str, str] | None:
             return (url, token)
     except (OSError, ValueError):
         logger.debug("could not read Weft config from %s", _GLOBAL_CLAUDE_CONFIG)
+    return None
+
+
+def _load_weft_stdio_config() -> tuple[str, list[str], dict[str, str]] | None:
+    """Resolve a stdio Weft MCP server (command, args, env) from ~/.claude.json.
+
+    The standard local Weft install is a stdio MCP server (a `command` entry,
+    no HTTP url / Bearer) — the form `_load_weft_config` can't reach. Returns
+    (command, args, env) when the global Claude config defines `weft` that way,
+    else None. The client spawns this per request; `env` is layered over the
+    daemon's own environment.
+    """
+    try:
+        cfg = json.loads(_GLOBAL_CLAUDE_CONFIG.read_text())
+        weft = cfg.get("mcpServers", {}).get("weft", {})
+        command = weft.get("command")
+        if command:
+            return (command, list(weft.get("args") or []), dict(weft.get("env") or {}))
+    except (OSError, ValueError):
+        logger.debug("could not read Weft stdio config from %s", _GLOBAL_CLAUDE_CONFIG)
     return None
 
 
@@ -541,14 +562,22 @@ class WeftCalibrationClient:
 
     def __init__(
         self,
-        url: str,
-        token: str,
+        url: str = "",
+        token: str = "",
         *,
         project: str | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
+        transport: str = "http",
+        command: str | None = None,
+        args: list[str] | None = None,
+        env: dict[str, str] | None = None,
     ) -> None:
+        self._transport = transport
         self._url = url
         self._token = token
+        self._command = command
+        self._args = args or []
+        self._env = env or {}
         self._project = project or os.environ.get(WEFT_PROJECT_ENV) or DEFAULT_CALIBRATE_PROJECT
         self._timeout = timeout
         self._session_id: str | None = None
@@ -556,13 +585,28 @@ class WeftCalibrationClient:
 
     @classmethod
     def from_env_or_config(cls, **kwargs: Any) -> "WeftCalibrationClient | None":
-        """Construct from env/global config, or None if Weft is not configured."""
-        conf = _load_weft_config()
-        if conf is None:
-            logger.info("Weft not configured — approval calibration tee disabled")
-            return None
-        url, token = conf
-        return cls(url, token, **kwargs)
+        """Construct from env/global config, or None if Weft is not configured.
+
+        Prefers an HTTP endpoint (env WEFT_MCP_URL+WEFT_MCP_TOKEN, or a `weft`
+        MCP server with a `url` in ~/.claude.json). Falls back to a stdio MCP
+        server (a `weft` entry with a `command` — the standard local install),
+        spawned per request. Returns None only when neither is configured — with
+        an actionable log line, so a stdio-only Weft no longer no-ops silently.
+        """
+        http = _load_weft_config()
+        if http is not None:
+            url, token = http
+            return cls(url, token, **kwargs)
+        stdio = _load_weft_stdio_config()
+        if stdio is not None:
+            command, args, env = stdio
+            return cls(transport="stdio", command=command, args=args, env=env, **kwargs)
+        logger.info(
+            "Weft tee disabled — no Weft MCP endpoint configured. Set "
+            "WEFT_MCP_URL+WEFT_MCP_TOKEN (HTTP), or add a `weft` MCP server to "
+            "~/.claude.json (a `url` for HTTP, or a `command` for stdio)."
+        )
+        return None
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -662,6 +706,105 @@ class WeftCalibrationClient:
         return None
 
     async def _request(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        """Dispatch a tools/call over the configured transport. Never raises."""
+        if self._transport == "stdio":
+            return await self._request_stdio(name, arguments)
+        return await self._request_http(name, arguments)
+
+    async def _request_stdio(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
+        """tools/call over a freshly-spawned stdio MCP subprocess. Best-effort.
+
+        Spawns the configured Weft server, runs initialize → initialized →
+        tools/call, then tears the process down. A fresh process per call keeps
+        lifecycle trivial (no reconnect/health logic) at the cost of spawn
+        overhead — fine for the low calibration cadence. Never raises.
+        """
+        proc = None
+        try:
+            async with self._lock:
+                proc = await asyncio.create_subprocess_exec(
+                    self._command,
+                    *self._args,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env={**os.environ, **self._env},
+                )
+                return await asyncio.wait_for(
+                    self._stdio_exchange(proc, name, arguments), timeout=self._timeout
+                )
+        except asyncio.TimeoutError:
+            logger.warning("Weft %s (stdio) timed out after %ss", name, self._timeout)
+            return None
+        except Exception:  # noqa: BLE001 — Weft calls must never break the approval path
+            logger.exception("Weft %s (stdio) error", name)
+            return None
+        finally:
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except (asyncio.TimeoutError, ProcessLookupError):
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+
+    async def _stdio_exchange(
+        self, proc: asyncio.subprocess.Process, name: str, arguments: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """initialize → initialized → tools/call over the subprocess's stdio.
+
+        MCP stdio framing is newline-delimited JSON-RPC (one object per line);
+        server logs go to stderr (discarded), so stdout carries only protocol
+        messages. Returns the tools/call response dict — same shape the HTTP path
+        yields, so `_extract_structured` handles both.
+        """
+        await self._stdio_send(proc, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": _PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "claude-discord-bridge", "version": "0.0.1"},
+            },
+        })
+        if await self._stdio_read(proc, expect_id=1) is None:
+            return None
+        await self._stdio_send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        await self._stdio_send(proc, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })
+        return await self._stdio_read(proc, expect_id=2)
+
+    @staticmethod
+    async def _stdio_send(proc: asyncio.subprocess.Process, msg: dict[str, Any]) -> None:
+        assert proc.stdin is not None
+        proc.stdin.write((json.dumps(msg) + "\n").encode())
+        await proc.stdin.drain()
+
+    @staticmethod
+    async def _stdio_read(
+        proc: asyncio.subprocess.Process, *, expect_id: int
+    ) -> dict[str, Any] | None:
+        """Read newline-delimited JSON-RPC from stdout until the message with
+        `expect_id` arrives. Skips notifications / log lines / unparseable noise;
+        returns None on EOF (process died or closed stdout)."""
+        assert proc.stdout is not None
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                return None
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == expect_id:
+                return msg
+
+    async def _request_http(self, name: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
         """tools/call with lazy handshake + one stale-session retry.
 
         Returns the parsed JSON-RPC response dict, or None on any failure.

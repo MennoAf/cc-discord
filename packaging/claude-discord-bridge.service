@@ -5,6 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# The wheel (`uv tool install`) does not ship the hooks/ tree, and a daemon does
+# NOT inherit your shell env — point BRIDGE_HOOKS_DIR at your checkout's hooks/.
+# Edit the path to match where you cloned the repo.
+Environment=BRIDGE_HOOKS_DIR=%h/claude-discord-bridge/hooks
 ExecStart=%h/.local/bin/claude-discord-bridge serve
 Restart=on-failure
 RestartSec=5s

@@ -47,6 +47,8 @@ logger = logging.getLogger(__name__)
 TASK_SETTINGS_DIR = Path.home() / ".local" / "state" / "claude-discord-bridge" / "task-settings"
 # Per-task attachment directory for files relayed from Discord.
 ATTACHMENTS_DIR = Path.home() / ".local" / "state" / "claude-discord-bridge" / "attachments"
+# Claude Code's global config — where per-folder trust state lives.
+CLAUDE_CONFIG_PATH = Path.home() / ".claude.json"
 
 # Hook scripts directory — resolved at import time for test monkeypatch support.
 # BRIDGE_HOOKS_DIR overrides the package-relative path; required when installed
@@ -307,6 +309,50 @@ def _write_task_layout(
     )
     out_path.write_text(layout)
     return out_path
+
+
+def pre_trust_cwd(cwd: str, *, config_path: Path | None = None) -> bool:
+    """Mark `cwd` as trusted in ~/.claude.json so Claude Code skips its one-time
+    per-folder "Do you trust the files in this folder?" dialog on spawn.
+
+    In a bridged session that dialog renders only inside the zellij pane
+    (invisible from Discord), so the first /start in a never-trusted cwd hangs
+    forever. Seeding the flag here lets the spawn bind immediately.
+
+    Default-on; set BRIDGE_PRETRUST_CWD=0 to disable (e.g. to vet each dir by
+    hand). Idempotent — no write if already trusted. Best-effort: never raises
+    into the spawn path; on any error the dialog may simply appear in-pane.
+    Returns True if the cwd is trusted afterward, False if disabled or errored.
+    """
+    if os.environ.get("BRIDGE_PRETRUST_CWD", "1") == "0":
+        return False
+    # Resolve at call time (not as a default arg) so tests can monkeypatch the
+    # module constant to keep the real ~/.claude.json untouched.
+    if config_path is None:
+        config_path = CLAUDE_CONFIG_PATH
+    key = str(Path(cwd).resolve())
+    try:
+        data = json.loads(config_path.read_text()) if config_path.exists() else {}
+        if not isinstance(data, dict):
+            logger.warning("pre_trust_cwd: %s is not a JSON object; skipping", config_path)
+            return False
+        projects = data.setdefault("projects", {})
+        proj = projects.setdefault(key, {}) if isinstance(projects, dict) else None
+        if not isinstance(proj, dict):
+            logger.warning("pre_trust_cwd: projects[%s] not an object; skipping", key)
+            return False
+        if proj.get("hasTrustDialogAccepted") is True:
+            return True  # already trusted — leave the file untouched
+        proj["hasTrustDialogAccepted"] = True
+        # Atomic replace so a crash/race can't truncate the user's config.
+        tmp = config_path.parent / f"{config_path.name}.bridge-tmp"
+        tmp.write_text(json.dumps(data, indent=2))
+        tmp.replace(config_path)
+        logger.info("pre_trust_cwd: marked %s trusted in %s", key, config_path)
+        return True
+    except Exception:
+        logger.exception("pre_trust_cwd failed for %s", cwd)
+        return False
 
 
 def _cleanup_task_settings(task_id: str, *, settings_dir: Path = TASK_SETTINGS_DIR) -> None:
@@ -1196,6 +1242,11 @@ class TaskRegistry:
             ],
             tab_name=tab_name,
         )
+
+        # Pre-trust the cwd so Claude Code's per-folder trust dialog doesn't
+        # hang the spawn — it renders only inside the pane, invisible from
+        # Discord. Best-effort + opt-out via BRIDGE_PRETRUST_CWD=0.
+        pre_trust_cwd(cwd)
 
         # Spawn via zellij; on failure, mark the task as crashed and re-raise
         try:

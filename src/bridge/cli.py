@@ -19,6 +19,7 @@ import click
 
 import bridge
 from bridge import metrics, state
+from bridge.tasks import HOOKS_DIR
 from bridge.bot import Bot
 from bridge.secrets import SECRETS_FILE, SecretsError, load_secrets, write_secrets, Secrets, secrets_file_perms
 from bridge.server import serve as serve_server
@@ -282,8 +283,11 @@ def doctor() -> None:
             settings_data = json.loads(settings_path.read_text())
             hooks = settings_data.get("hooks", {})
 
-            # Compute expected hook paths at runtime
-            expected_hooks_dir = Path(bridge.__file__).parent.parent.parent / "hooks"
+            # Compute expected hook paths at runtime. Use the same resolution as
+            # the runtime (tasks.HOOKS_DIR) so BRIDGE_HOOKS_DIR is honored —
+            # otherwise doctor checks the package-relative path and false-reports
+            # under `uv tool install` (the wheel doesn't ship hooks/).
+            expected_hooks_dir = HOOKS_DIR
             expected_stop_path = str(expected_hooks_dir / "notify-stop.py")
             expected_notif_path = str(expected_hooks_dir / "notify-notification.py")
 
@@ -410,7 +414,10 @@ def doctor() -> None:
     #   - notify-stop / notify-notification: registered in the user's global
     #     ~/.claude/settings.json (verified earlier in checks 5-6).
     #   - event / pretooluse-approve: injected per-task by `_write_task_settings`.
-    hooks_dir = Path(bridge.__file__).parent.parent.parent / "hooks"
+    # HOOKS_DIR honors BRIDGE_HOOKS_DIR (the runtime resolution); the wheel does
+    # not ship hooks/, so a `uv tool install` deployment must set it.
+    hooks_dir = HOOKS_DIR
+    hooks_env_set = bool(os.environ.get("BRIDGE_HOOKS_DIR"))
     hook_scripts = [
         "notify-stop.py",
         "notify-notification.py",
@@ -423,7 +430,16 @@ def doctor() -> None:
             click.echo(f"[ok] hook script — {script_name}")
         else:
             if not script_path.exists():
-                click.echo(f"[fail] hook script — {script_name} missing", err=True)
+                hint = (
+                    ""
+                    if hooks_env_set
+                    else "  (set BRIDGE_HOOKS_DIR to your checkout's hooks/ — "
+                    "the wheel doesn't ship it under `uv tool install`)"
+                )
+                click.echo(
+                    f"[fail] hook script — {script_name} missing at {hooks_dir}{hint}",
+                    err=True,
+                )
             else:
                 click.echo(f"[fail] hook script — {script_name} not executable", err=True)
             failed = True

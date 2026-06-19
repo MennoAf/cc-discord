@@ -3,7 +3,18 @@
 import aiosqlite
 import pytest
 
+from bridge import tasks
 from bridge.state import init_schema
+
+
+@pytest.fixture(autouse=True)
+def _isolate_claude_config(tmp_path, monkeypatch):
+    """Never let a test touch the real ~/.claude.json. spawn_task calls
+    pre_trust_cwd, which writes the per-folder trust flag into that file in
+    production — redirect it to a throwaway path so the suite can't pollute the
+    developer's (or CI's) global Claude config. Tests that exercise pre_trust_cwd
+    directly pass their own config_path and are unaffected."""
+    monkeypatch.setattr(tasks, "CLAUDE_CONFIG_PATH", tmp_path / "claude.json")
 
 
 async def init_db_schema(conn: aiosqlite.Connection) -> None:

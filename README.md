@@ -116,6 +116,13 @@ systemctl --user enable --now claude-discord-bridge
 ```
 If `systemctl --user` errors with `Operation not permitted`, run `sudo loginctl enable-linger $USER` first.
 
+> **`uv tool install` requires `BRIDGE_HOOKS_DIR`.** The wheel ships only
+> `src/bridge`, not the repo-root `hooks/` tree, so a tool/pipx install can't
+> find the hook scripts on its own. Set `BRIDGE_HOOKS_DIR` to your checkout's
+> `hooks/` dir (the shipped systemd unit already sets it; a launchd plist or bare
+> `serve` must export it too — a daemon does not inherit your shell env).
+> `claude-discord-bridge doctor` reports the resolved path and hints when it's unset.
+
 **macOS launchd user agent (survives reboots and login):**
 
 ```bash
@@ -243,6 +250,8 @@ Commands without an explicit `thread:` argument operate on the task whose thread
 | `BRIDGE_CONTEXT_LIMIT` | _(model default)_ | Override the per-model context window for `/stats` math (e.g. `1000000` for `[1m]`). |
 | `BRIDGE_PROJECT_ROOTS` | _(unset)_ | Colon-separated parent paths whose immediate subfolders are spawnable from `/spawn`'s autocomplete picker. Example: `/Users/me/code/Work:/Users/me/code/Personal`. |
 | `BRIDGE_SPAWN_BIND_TIMEOUT_SECS` | `60` | How long to wait for claude's `SessionStart` hook before giving up and relaying the user's message anyway. Cold-start with multiple MCP servers + plugin sync regularly takes 15–40s; bump higher on slow hardware. |
+| `BRIDGE_HOOKS_DIR` | _(package-relative)_ | Path to the `hooks/` tree. **Required for `uv tool install` / pipx** — the wheel ships only `src/bridge`, so the package-relative fallback can't find the hooks. Point it at your checkout's `hooks/`. |
+| `BRIDGE_PRETRUST_CWD` | `1` (on) | On spawn, seed `~/.claude.json` `projects[cwd].hasTrustDialogAccepted=true` so Claude Code's per-folder trust dialog (which renders only inside the pane, invisible from Discord) doesn't hang the session. Set `0` to disable and trust each dir by hand once (`cd <cwd> && claude` → "Yes, proceed"). |
 | `WISPR_FLOW_API_TOKEN` | _(unset)_ | If set, voice memos use Wispr Flow's API; otherwise local `whisper`. |
 | `BRIDGE_WHISPER_BIN` | `whisper` | Override the local-whisper binary path. |
 | `BRIDGE_WHISPER_MODEL` | `base` | Whisper model size. |
