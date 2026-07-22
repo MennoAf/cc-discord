@@ -77,6 +77,14 @@ _BASH_DEFAULT_TIMEOUT_MS = "600000"      # 10 min — covers a typical pytest / 
 _BASH_MAX_TIMEOUT_MS = "1800000"          # 30 min — ceiling the agent can request via `timeout=` arg.
 _BASH_MAX_OUTPUT_LENGTH = "200000"        # ~200 KB — fits a verbose pytest stdout.
 
+# Gosling's observer hooks capture the tool-call seam without taking over the
+# bridge's approval path.  Keep this matcher aligned with the Claude adapter's
+# supported tool names; the explicit autonomy-off env value is a fail-closed
+# deployment guard, even when the daemon inherited a different shell env.
+_GOSLING_TOOL_MATCHER = "Bash|Edit|Write|MultiEdit|NotebookEdit|WebFetch"
+_GOSLING_PRETOOLUSE_COMMAND = "gosling-pretooluse"
+_GOSLING_POSTTOOLUSE_COMMAND = "gosling-posttooluse"
+
 # Appended to the spawned claude's system prompt via --append-system-prompt.
 # Brief on purpose: the env vars above do the load-bearing work; the prompt
 # just teaches the agent the redirect pattern for cases where output volume
@@ -185,14 +193,11 @@ def _write_task_settings(
 ) -> Path:
     """Generate the task-scoped settings JSON. Returns the absolute path written.
 
-    Registers `event.py` for the observability events. PreToolUse is
-    registered ONLY for `AskUserQuestion` and `ExitPlanMode` so the bridge
-    can intercept those interactive prompts (the hook body carries the
-    full structured `tool_input`, which we can post to Discord with proper
-    options/reactions before the tool blocks for TUI input). All other
-    PreToolUse traffic is left unhooked so the user's permission mode
-    (typically `defaultMode: "auto"`) drives approvals via Claude Code's
-    own classifier.
+    Registers `event.py` for the bridge observability events and Gosling's
+    observer hooks for the supported tool-call seam. The bridge still owns
+    Discord approval routing for `AskUserQuestion` and `ExitPlanMode`; Gosling
+    is explicitly forced into flag-OFF mode here, so its PreToolUse hook emits
+    `ask` and its PostToolUse hook only records the outcome.
 
     Also copies user-scope `mcpServers` from `~/.claude/settings.json` into
     the per-task settings — `claude --settings <file>` doesn't inherit them
@@ -207,6 +212,7 @@ def _write_task_settings(
             "BASH_DEFAULT_TIMEOUT_MS": _BASH_DEFAULT_TIMEOUT_MS,
             "BASH_MAX_TIMEOUT_MS": _BASH_MAX_TIMEOUT_MS,
             "BASH_MAX_OUTPUT_LENGTH": _BASH_MAX_OUTPUT_LENGTH,
+            "GOSLING_AUTONOMY": "0",
         },
         "hooks": {
             "PreToolUse": [
@@ -218,6 +224,10 @@ def _write_task_settings(
                     "matcher": "ExitPlanMode",
                     "hooks": [{"type": "command", "command": event_script}],
                 },
+                {
+                    "matcher": _GOSLING_TOOL_MATCHER,
+                    "hooks": [{"type": "command", "command": _GOSLING_PRETOOLUSE_COMMAND}],
+                },
             ],
             "SessionStart": [
                 {"matcher": "*", "hooks": [{"type": "command", "command": event_script}]},
@@ -227,6 +237,10 @@ def _write_task_settings(
             ],
             "PostToolUse": [
                 {"matcher": "*", "hooks": [{"type": "command", "command": event_script}]},
+                {
+                    "matcher": _GOSLING_TOOL_MATCHER,
+                    "hooks": [{"type": "command", "command": _GOSLING_POSTTOOLUSE_COMMAND}],
+                },
             ],
             "PostToolUseFailure": [
                 {"matcher": "*", "hooks": [{"type": "command", "command": event_script}]},

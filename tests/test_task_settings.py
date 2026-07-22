@@ -7,6 +7,9 @@ import pytest
 
 from bridge.tasks import (
     TaskRegistry,
+    _GOSLING_POSTTOOLUSE_COMMAND,
+    _GOSLING_PRETOOLUSE_COMMAND,
+    _GOSLING_TOOL_MATCHER,
     _BRIDGE_SYSTEM_PROMPT,
     _cleanup_task_settings,
     _read_user_mcp_servers,
@@ -35,10 +38,9 @@ class TestWriteTaskSettings:
 
     def test_write_task_settings_json_structure(self, tmp_path: Path) -> None:
         """_write_task_settings registers the observability events plus
-        PreToolUse scoped to AskUserQuestion / ExitPlanMode.
-
-        Wider PreToolUse matchers are intentionally omitted so the user's
-        auto-mode classifier drives approvals for everything else.
+        PreToolUse scoped to the bridge's interactive prompts plus Gosling's
+        observer matcher. Gosling is flag-OFF and must not replace the bridge's
+        approval routing.
         """
         settings_dir = tmp_path / "settings"
         hooks_dir = tmp_path / "hooks"
@@ -65,9 +67,30 @@ class TestWriteTaskSettings:
         ]
         for event in expected_events:
             assert event in hooks, f"Missing event: {event}"
-        # PreToolUse only matches AskUserQuestion + ExitPlanMode, NOT *.
+        # The bridge handles the two interactive prompts; Gosling observes the
+        # supported tool seam without taking over approval decisions.
         matchers = {m.get("matcher") for m in hooks["PreToolUse"]}
-        assert matchers == {"AskUserQuestion", "ExitPlanMode"}, matchers
+        assert matchers == {
+            "AskUserQuestion",
+            "ExitPlanMode",
+            _GOSLING_TOOL_MATCHER,
+        }, matchers
+
+        gosling_pre = next(
+            entry for entry in hooks["PreToolUse"]
+            if entry["matcher"] == _GOSLING_TOOL_MATCHER
+        )
+        assert gosling_pre["hooks"] == [
+            {"type": "command", "command": _GOSLING_PRETOOLUSE_COMMAND}
+        ]
+
+        gosling_post = next(
+            entry for entry in hooks["PostToolUse"]
+            if entry["matcher"] == _GOSLING_TOOL_MATCHER
+        )
+        assert gosling_post["hooks"] == [
+            {"type": "command", "command": _GOSLING_POSTTOOLUSE_COMMAND}
+        ]
 
     def test_write_task_settings_hook_paths_absolute(self, tmp_path: Path) -> None:
         """_write_task_settings uses absolute paths for hook scripts."""
@@ -107,8 +130,8 @@ class TestWriteTaskSettings:
         assert out_path.exists()
 
     def test_write_task_settings_each_event_one_matcher(self, tmp_path: Path) -> None:
-        """Observability events use a `*` matcher; PreToolUse has narrow
-        matchers for the two interactive tools we intercept."""
+        """Bridge observability uses wildcard matchers; Gosling observes the
+        supported tool seam; bridge prompt handling remains narrow."""
         settings_dir = tmp_path / "settings"
         hooks_dir = tmp_path / "hooks"
         hooks_dir.mkdir()
@@ -129,6 +152,12 @@ class TestWriteTaskSettings:
                 assert {m["matcher"] for m in matchers} == {
                     "AskUserQuestion",
                     "ExitPlanMode",
+                    _GOSLING_TOOL_MATCHER,
+                }
+            elif event == "PostToolUse":
+                assert {m["matcher"] for m in matchers} == {
+                    "*",
+                    _GOSLING_TOOL_MATCHER,
                 }
             else:
                 assert len(matchers) == 1, f"Event {event} should have exactly 1 matcher"
@@ -156,6 +185,7 @@ class TestBashResilienceEnv:
         assert env["BASH_DEFAULT_TIMEOUT_MS"] == "600000"
         assert env["BASH_MAX_TIMEOUT_MS"] == "1800000"
         assert env["BASH_MAX_OUTPUT_LENGTH"] == "200000"
+        assert env["GOSLING_AUTONOMY"] == "0"
 
     def test_env_values_are_strings(self, tmp_path: Path) -> None:
         """Claude Code's settings.json env block requires string values —

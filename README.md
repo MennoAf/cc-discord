@@ -25,6 +25,7 @@ A separate webhook URL at `~/.claude/discord-notify-webhook` is used as a fallba
 - Python 3.12 managed by [uv](https://github.com/astral-sh/uv) (the repo pins it via `.python-version`).
 - A Discord application with a bot, message-content intent enabled, invited to a guild you control, with permission to view + send messages + create public threads in one channel.
 - [Claude Code](https://docs.claude.com/claude-code) installed.
+- Gosling installed with `gosling-pretooluse` and `gosling-posttooluse` on the spawned session's `PATH` (the bridge's Discord-driven capture runs with autonomy forced off).
 
 ## Setup
 
@@ -237,7 +238,14 @@ Commands without an explicit `thread:` argument operate on the task whose thread
 
 3. **State directories** are auto-created under `~/.local/state/claude-discord-bridge/` (task-settings, attachments, the SQLite db). No manual setup needed.
 
-4. **Optional: get `@`-mentioned when claude is stuck**. Export `BRIDGE_NOTIFY_USER_ID=<your-discord-user-id>` so AskUserQuestion / ExitPlanMode / free-text-stall prompts prefix with a mention.
+4. **Install Gosling for flag-OFF capture.** Install the companion Gosling package, then verify both commands resolve in the same environment the bridge uses:
+   ```bash
+   uv tool install /path/to/gosling
+   command -v gosling-pretooluse gosling-posttooluse
+   ```
+   Discord-driven task settings inject these hooks for `Bash`, `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, and `WebFetch`, while setting `GOSLING_AUTONOMY=0`. The hooks observe and record decisions; they do not replace Claude Code or Discord approval routing.
+
+5. **Optional: get `@`-mentioned when claude is stuck**. Export `BRIDGE_NOTIFY_USER_ID=<your-discord-user-id>` so AskUserQuestion / ExitPlanMode / free-text-stall prompts prefix with a mention.
 
 ### Configuration env vars
 

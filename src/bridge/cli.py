@@ -463,6 +463,24 @@ def doctor() -> None:
         click.echo(f"[warn] claude CLI — error: {e}", err=True)
         warned = True
 
+    # Check 11: Gosling capture commands. These are injected into every
+    # Discord-driven task's settings, but remain a warning so the core bridge
+    # can still start while an operator is installing the companion package.
+    gosling_missing = [
+        command for command in ("gosling-pretooluse", "gosling-posttooluse")
+        if shutil.which(command) is None
+    ]
+    if gosling_missing:
+        click.echo(
+            "[warn] Gosling capture — missing from PATH: "
+            + ", ".join(gosling_missing)
+            + "; install Gosling before starting Discord-driven tasks",
+            err=True,
+        )
+        warned = True
+    else:
+        click.echo("[ok] Gosling capture — pre/post hooks on PATH")
+
     # Final summary
     click.echo()
     if failed:
