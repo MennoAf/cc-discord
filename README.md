@@ -166,6 +166,10 @@ Write `~/Library/LaunchAgents/local.claude-discord-bridge.plist`, replacing `<yo
     <string>/Users/<you>/Library/Logs/claude-discord-bridge.log</string>
     <key>EnvironmentVariables</key>
     <dict>
+        <key>BRIDGE_BACKEND</key>
+        <string>polytoken</string>
+        <key>BRIDGE_ALLOWED_USER_IDS</key>
+        <string>&lt;your-discord-user-id&gt;</string>
         <key>PATH</key>
         <string>/Users/<you>/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     </dict>
