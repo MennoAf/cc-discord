@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import sys
 import time
 
@@ -1501,7 +1502,7 @@ async def test_ttl_disabled_honors_untracked_always(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_post_hoc_veto_revokes_auto_allow(tmp_path):
+async def test_post_hoc_veto_revokes_auto_allow(tmp_path, monkeypatch):
     # Reacting 🛑 to an auto-allow notice revokes the trust: force-demote to
     # 'earned', clear the promotion record, and tee the regret as a rejection.
     conn = await state.open_db(tmp_path / "t.db")
@@ -1510,6 +1511,17 @@ async def test_post_hoc_veto_revokes_auto_allow(tmp_path):
     bot = _SeqBot()
     recorder = _RecordingWeft(autonomy_info=_ALWAYS)
     router = ApprovalRouter(bot, conn, timeout=10.0, weft_client=recorder, autonomy_enabled=True)
+
+    captured = tmp_path / "gosling-veto-input.json"
+    veto_script = tmp_path / "gosling-veto.py"
+    veto_script.write_text(
+        "import pathlib, sys\n"
+        "pathlib.Path(sys.argv[1]).write_text(sys.stdin.read())\n"
+    )
+    monkeypatch.setenv(
+        "GOSLING_VETO_COMMAND",
+        f"{shlex.quote(sys.executable)} {shlex.quote(str(veto_script))} {shlex.quote(str(captured))}",
+    )
 
     decision, reason = await router.request_permission(
         request_id="req-v", task_id="task-v", thread_id=7006,
@@ -1543,6 +1555,10 @@ async def test_post_hoc_veto_revokes_auto_allow(tmp_path):
     assert m.vetoes == 1
     assert m.auto_allow == 1
     assert m.regret_rate == 1.0
+    assert json.loads(captured.read_text()) == {
+        "tool_name": "Read",
+        "tool_input": {"file_path": "/x"},
+    }
     # One-shot: a second reaction is a no-op (registry entry already consumed).
     assert await router.resolve_by_reaction(notice_id, "🛑", False) is False
     await state.close_db(conn)

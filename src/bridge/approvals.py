@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -42,6 +43,10 @@ PROMOTION_GATE_COOLDOWN = 3600.0
 # Emoji the human reacts with to revoke an auto-allow after the fact (post-hoc
 # veto). The auto-allow notice is seeded with it for one-tap revoke.
 _VETO_EMOJI = "🛑"
+_GOSLING_VETO_COMMAND_ENV = "GOSLING_VETO_COMMAND"
+_GOSLING_VETO_TIMEOUT_ENV = "GOSLING_VETO_TIMEOUT_S"
+_DEFAULT_GOSLING_VETO_COMMAND = "gosling-veto"
+_DEFAULT_GOSLING_VETO_TIMEOUT_S = 5.0
 
 
 def _env_autonomy_ttl_days() -> float:
@@ -111,11 +116,14 @@ class _AutoAllowNotice:
     trust that produced it (post-hoc veto)."""
     category: str
     description: str
+    tool_name: str
+    tool_input: dict[str, Any]
     thread_id: int
     # Identity of the auto-allow this notice is for, so a veto can be written to
     # approval_log (audit trail + the regret-rate tripwire) tied back to it.
     request_id: str
     task_id: str
+    auto_allow_judgment_id: int | None = None
 
 
 @dataclass
@@ -133,6 +141,99 @@ class _PendingTuiAnswer:
     future: asyncio.Future
     message_id: int | None = None
     created_at: float = field(default_factory=time.time)
+
+
+def _gosling_veto_timeout() -> float:
+    """Return the bounded timeout for the optional Gosling veto subprocess."""
+    raw = os.environ.get(_GOSLING_VETO_TIMEOUT_ENV, "")
+    if not raw:
+        return _DEFAULT_GOSLING_VETO_TIMEOUT_S
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "%s=%r is not a number — using default %.1fs",
+            _GOSLING_VETO_TIMEOUT_ENV,
+            raw,
+            _DEFAULT_GOSLING_VETO_TIMEOUT_S,
+        )
+        return _DEFAULT_GOSLING_VETO_TIMEOUT_S
+    if value <= 0:
+        logger.warning(
+            "%s=%r must be positive — using default %.1fs",
+            _GOSLING_VETO_TIMEOUT_ENV,
+            raw,
+            _DEFAULT_GOSLING_VETO_TIMEOUT_S,
+        )
+        return _DEFAULT_GOSLING_VETO_TIMEOUT_S
+    return value
+
+
+async def _invoke_gosling_veto(notice: _AutoAllowNotice) -> bool:
+    """Invoke Gosling's exact-correlation veto seam for an auto-allow notice.
+
+    The bridge keeps its existing local demotion path for compatibility while
+    Gosling becomes the canonical recorder of correlated veto regret. A missing
+    command, malformed command setting, timeout, or non-zero exit is observable
+    in the bridge logs and never escapes into the approval loop.
+    """
+    raw_command = os.environ.get(
+        _GOSLING_VETO_COMMAND_ENV,
+        _DEFAULT_GOSLING_VETO_COMMAND,
+    ).strip()
+    try:
+        argv = shlex.split(raw_command)
+    except ValueError:
+        logger.exception("invalid %s=%r", _GOSLING_VETO_COMMAND_ENV, raw_command)
+        return False
+    if not argv:
+        logger.error("%s is empty; Gosling veto was not invoked", _GOSLING_VETO_COMMAND_ENV)
+        return False
+
+    payload: dict[str, Any] = {
+        "tool_name": notice.tool_name,
+        "tool_input": notice.tool_input,
+    }
+    if notice.auto_allow_judgment_id is not None:
+        payload["auto_allow_judgment_id"] = notice.auto_allow_judgment_id
+    encoded = json.dumps(payload, default=str).encode()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(encoded),
+                timeout=_gosling_veto_timeout(),
+            )
+        except asyncio.TimeoutError:
+            proc.kill()
+            try:
+                await proc.wait()
+            except ProcessLookupError:
+                pass
+            logger.error("Gosling veto timed out after %.1fs", _gosling_veto_timeout())
+            return False
+    except OSError:
+        logger.exception("failed to start Gosling veto command %r", argv)
+        return False
+
+    if proc.returncode != 0:
+        logger.error(
+            "Gosling veto exited %s: %s",
+            proc.returncode,
+            stderr.decode("utf-8", errors="replace").strip()[:500],
+        )
+        return False
+    logger.info(
+        "Gosling veto invoked for %s (output=%s)",
+        notice.category,
+        stdout.decode("utf-8", errors="replace").strip()[:200],
+    )
+    return True
 
 
 class ApprovalRouter:
@@ -396,6 +497,8 @@ class ApprovalRouter:
                         _AutoAllowNotice(
                             category=category,
                             description=weft.summarize_tool_input(tool_name, tool_input),
+                            tool_name=tool_name,
+                            tool_input=dict(tool_input),
                             thread_id=thread_id,
                             request_id=request_id,
                             task_id=task_id,
@@ -627,13 +730,16 @@ class ApprovalRouter:
         """Handle a post-hoc veto: the human reacted to an auto-allow notice to
         revoke the trust that produced it. Force-demotes the action to 'earned'
         immediately, clears the bridge promotion record, and tees a 'rejected' so
-        calibration history reflects the regret. One-shot per notice. Returns True
-        if this message was a vetoable auto-allow notice, else False."""
+        calibration history reflects the regret. Gosling also receives the
+        original tool payload so it can record exact correlated regret. One-shot
+        per notice. Returns True if this message was a vetoable auto-allow notice,
+        else False."""
         async with self._lock:
             notice = self._auto_notice_by_message_id.pop(message_id, None)
         if notice is None:
             return False
         category = notice.category
+        await _invoke_gosling_veto(notice)
         # Record the veto in approval_log (audit trail + the regret-rate tripwire:
         # vetoes / auto-allows). A synthetic request_id keeps the PK unique while
         # tying back to the auto-allow it revokes; tool_name carries the category so

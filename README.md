@@ -25,7 +25,9 @@ A separate webhook URL at `~/.claude/discord-notify-webhook` is used as a fallba
 - Python 3.12 managed by [uv](https://github.com/astral-sh/uv) (the repo pins it via `.python-version`).
 - A Discord application with a bot, message-content intent enabled, invited to a guild you control, with permission to view + send messages + create public threads in one channel.
 - [Claude Code](https://docs.claude.com/claude-code) installed.
-- Gosling installed with `gosling-pretooluse` and `gosling-posttooluse` on the spawned session's `PATH` (the bridge's Discord-driven capture runs with autonomy forced off).
+- Gosling installed with `gosling-pretooluse`, `gosling-posttooluse`, and
+  `gosling-veto` on the spawned session's `PATH` (the bridge's Discord-driven
+  capture runs with autonomy forced off).
 
 ## Setup
 
@@ -241,9 +243,15 @@ Commands without an explicit `thread:` argument operate on the task whose thread
 4. **Install Gosling for flag-OFF capture.** Install the companion Gosling package, then verify both commands resolve in the same environment the bridge uses:
    ```bash
    uv tool install /path/to/gosling
-   command -v gosling-pretooluse gosling-posttooluse
+   command -v gosling-pretooluse gosling-posttooluse gosling-veto
    ```
    Discord-driven task settings inject these hooks for `Bash`, `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, and `WebFetch`, while setting `GOSLING_AUTONOMY=0`. The hooks observe and record decisions; they do not replace Claude Code or Discord approval routing.
+
+   When bridge autonomy is enabled in a separately supervised window, the
+   auto-allow notice's 🛑 handler invokes `gosling-veto` with the original tool
+   payload. Gosling resolves the exact prior auto-allow by call identity, or by
+   an explicit judgment ID when a caller supplies one, and records correlated
+   regret without blocking the approval loop.
 
 5. **Optional: get `@`-mentioned when claude is stuck**. Export `BRIDGE_NOTIFY_USER_ID=<your-discord-user-id>` so AskUserQuestion / ExitPlanMode / free-text-stall prompts prefix with a mention.
 
@@ -260,6 +268,8 @@ Commands without an explicit `thread:` argument operate on the task whose thread
 | `BRIDGE_SPAWN_BIND_TIMEOUT_SECS` | `60` | How long to wait for claude's `SessionStart` hook before giving up and relaying the user's message anyway. Cold-start with multiple MCP servers + plugin sync regularly takes 15–40s; bump higher on slow hardware. |
 | `BRIDGE_HOOKS_DIR` | _(package-relative)_ | Path to the `hooks/` tree. **Required for `uv tool install` / pipx** — the wheel ships only `src/bridge`, so the package-relative fallback can't find the hooks. Point it at your checkout's `hooks/`. |
 | `BRIDGE_PRETRUST_CWD` | `1` (on) | On spawn, seed `~/.claude.json` `projects[cwd].hasTrustDialogAccepted=true` so Claude Code's per-folder trust dialog (which renders only inside the pane, invisible from Discord) doesn't hang the session. Set `0` to disable and trust each dir by hand once (`cd <cwd> && claude` → "Yes, proceed"). |
+| `GOSLING_VETO_COMMAND` | `gosling-veto` | Override the Gosling veto executable or command prefix used by the 🛑 auto-allow handler. |
+| `GOSLING_VETO_TIMEOUT_S` | `5` | Maximum seconds the bridge waits for the Gosling veto subprocess before logging the failure and continuing safely. |
 | `WISPR_FLOW_API_TOKEN` | _(unset)_ | If set, voice memos use Wispr Flow's API; otherwise local `whisper`. |
 | `BRIDGE_WHISPER_BIN` | `whisper` | Override the local-whisper binary path. |
 | `BRIDGE_WHISPER_MODEL` | `base` | Whisper model size. |
@@ -270,7 +280,9 @@ Commands without an explicit `thread:` argument operate on the task whose thread
 uv run claude-discord-bridge doctor
 ```
 
-Runs ten checks: secrets file present + 0600, daemon health, settings.json hooks (Stop/Notification), `/ask-discord` skill symlink, `zellij` installed, bridge session reachable, task-settings dir writable, all hook scripts present, `claude` on PATH.
+Runs setup checks for secrets, daemon health, settings hooks, skills, zellij,
+the bridge session, writable state directories, hook scripts, Claude on PATH,
+and all three Gosling commands (`pretooluse`, `posttooluse`, `veto`).
 
 ## Architecture
 
