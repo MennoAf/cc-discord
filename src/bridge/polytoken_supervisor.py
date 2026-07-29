@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from bridge.backends import BackendSession
 
@@ -53,6 +56,16 @@ class PolytokenSessionRecord:
 
 
 Runner = Callable[[list[str], str | None], Awaitable[CommandResult]]
+Killer = Callable[[int, int], None]
+
+
+class ProcessHandle(Protocol):
+    def terminate(self) -> None: ...
+
+    async def wait(self) -> int: ...
+
+
+Launcher = Callable[[list[str]], Awaitable[ProcessHandle]]
 
 
 async def _default_runner(argv: list[str], cwd: str | None) -> CommandResult:
@@ -70,6 +83,15 @@ async def _default_runner(argv: list[str], cwd: str | None) -> CommandResult:
     )
 
 
+async def _default_launcher(argv: list[str]) -> ProcessHandle:
+    return await asyncio.create_subprocess_exec(
+        *argv,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
 class PolytokenSupervisor:
     """Spawn sessions and discover credentials through structured CLI output."""
 
@@ -78,11 +100,20 @@ class PolytokenSupervisor:
         *,
         binary: str = "polytoken",
         runner: Runner | None = None,
+        launcher: Launcher | None = None,
+        killer: Killer | None = None,
+        global_config_dir: str | None = None,
         discovery_timeout_seconds: float = 20.0,
         discovery_interval_seconds: float = 0.25,
     ) -> None:
         self._binary = binary
         self._runner = runner or _default_runner
+        self._launcher = launcher or _default_launcher
+        self._killer = killer or os.kill
+        self._global_config_dir = (
+            global_config_dir
+            or str(Path.home() / ".config" / "polytoken")
+        )
         self._discovery_timeout = discovery_timeout_seconds
         self._discovery_interval = discovery_interval_seconds
 
@@ -150,6 +181,74 @@ class PolytokenSupervisor:
                     "structured registry"
                 )
             await asyncio.sleep(self._discovery_interval)
+
+    async def resume(
+        self,
+        session: BackendSession,
+    ) -> PolytokenSessionRecord:
+        """Resume a stopped daemon without attaching a TUI."""
+
+        live = await self.find_session(session.session_id)
+        if live is not None:
+            return live
+        if not session.credential_file:
+            raise PolytokenSupervisorError(
+                f"session {session.session_id} has no credential file"
+            )
+        if not Path(session.credential_file).is_file():
+            raise PolytokenSupervisorError(
+                f"session credential file is missing: "
+                f"{session.credential_file}"
+            )
+        if not Path(session.cwd).is_dir():
+            raise PolytokenSupervisorError(
+                f"session cwd is missing: {session.cwd}"
+            )
+
+        process = await self._launcher(
+            [
+                self._binary,
+                "daemon",
+                "--resume",
+                "--session-id",
+                session.session_id,
+                "--project-dir",
+                session.cwd,
+                "--credential-file",
+                session.credential_file,
+                "--global-config-dir",
+                self._global_config_dir,
+            ]
+        )
+        deadline = asyncio.get_running_loop().time() + self._discovery_timeout
+        while True:
+            record = await self.find_session(session.session_id)
+            if record is not None:
+                return record
+            if asyncio.get_running_loop().time() >= deadline:
+                process.terminate()
+                await process.wait()
+                raise PolytokenSupervisorError(
+                    f"resumed session {session.session_id} did not appear "
+                    "in the structured registry; terminated launched process"
+                )
+            await asyncio.sleep(self._discovery_interval)
+
+    async def kill(self, session_id: str) -> bool:
+        """Send SIGTERM to the exact currently registered daemon process."""
+
+        record = await self.find_session(session_id)
+        if record is None:
+            return False
+        try:
+            self._killer(record.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return False
+        except OSError as exc:
+            raise PolytokenSupervisorError(
+                f"cannot terminate session {session_id} pid {record.pid}: {exc}"
+            ) from exc
+        return True
 
 
 def parse_session_registry(payload: object) -> list[PolytokenSessionRecord]:

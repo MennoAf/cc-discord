@@ -1,0 +1,192 @@
+"""TaskBackend implementation for capability-compatible Polytoken daemons."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from urllib.parse import urlparse
+
+from bridge.backends import (
+    BackendCapabilities,
+    BackendEvent,
+    BackendSession,
+    TaskBackend,
+)
+from bridge.polytoken_client import (
+    DaemonCredential,
+    PolytokenClient,
+    PolytokenClientError,
+)
+from bridge.polytoken_contract import (
+    PolytokenContract,
+    probe_installed_contract,
+)
+from bridge.polytoken_supervisor import (
+    PolytokenSessionRecord,
+    PolytokenSupervisor,
+)
+
+
+class PolytokenBackendError(RuntimeError):
+    """The Polytoken backend could not fulfill a task operation."""
+
+
+class PolytokenBackend(TaskBackend):
+    """Provider adapter built from runtime-discovered capabilities."""
+
+    def __init__(
+        self,
+        contract: PolytokenContract,
+        *,
+        supervisor: PolytokenSupervisor | None = None,
+    ) -> None:
+        self._contract = contract
+        self._supervisor = supervisor or PolytokenSupervisor()
+        self._clients: dict[str, PolytokenClient] = {}
+
+    @classmethod
+    async def create(
+        cls,
+        *,
+        binary: str = "polytoken",
+        supervisor: PolytokenSupervisor | None = None,
+    ) -> "PolytokenBackend":
+        contract = await probe_installed_contract(binary=binary)
+        return cls(contract, supervisor=supervisor)
+
+    @property
+    def capabilities(self) -> BackendCapabilities:
+        return BackendCapabilities(
+            provider="polytoken",
+            version=self._contract.diagnostic_version,
+            operations=self._contract.operations,
+            event_types=self._contract.event_types,
+            optional_controls=self._contract.optional_controls,
+        )
+
+    async def spawn(self, cwd: str) -> BackendSession:
+        record = await self._supervisor.spawn(cwd)
+        return record.as_backend_session()
+
+    async def resume(self, session: BackendSession) -> BackendSession:
+        self._require_provider(session)
+        record = await self._supervisor.resume(session)
+        await self._drop_client(session.session_id)
+        return record.as_backend_session()
+
+    async def prompt(self, session: BackendSession, content: str) -> str:
+        accepted = await (await self._client(session)).prompt(content)
+        return accepted.prompt_id
+
+    async def events(
+        self,
+        session: BackendSession,
+        *,
+        after_sequence: int | None = None,
+    ) -> AsyncIterator[BackendEvent]:
+        client = await self._client(session)
+        async for event in client.events(after_sequence=after_sequence):
+            yield event
+
+    async def state(self, session: BackendSession) -> dict:
+        return await (await self._client(session)).state()
+
+    async def history(self, session: BackendSession) -> dict:
+        return await (await self._client(session)).history()
+
+    async def stop(self, session: BackendSession) -> bool:
+        self._require_provider(session)
+        try:
+            await (await self._client(session)).terminate()
+        except PolytokenClientError as exc:
+            if exc.status is None:
+                return False
+            raise
+        finally:
+            await self._drop_client(session.session_id)
+        return True
+
+    async def kill(self, session: BackendSession) -> None:
+        self._require_provider(session)
+        await self._supervisor.kill(session.session_id)
+        await self._drop_client(session.session_id)
+
+    async def set_model(
+        self,
+        session: BackendSession,
+        model: str,
+        *,
+        effort: str | None = None,
+    ) -> None:
+        await (await self._client(session)).set_model(model, effort=effort)
+
+    async def set_facet(self, session: BackendSession, facet: str) -> None:
+        await (await self._client(session)).set_facet(facet)
+
+    async def respond_interrogative(
+        self,
+        session: BackendSession,
+        interrogative_id: str,
+        response: dict,
+    ) -> None:
+        await (await self._client(session)).respond_interrogative(
+            interrogative_id,
+            response,
+        )
+
+    async def close(self) -> None:
+        clients = list(self._clients.values())
+        self._clients.clear()
+        for client in clients:
+            await client.close()
+
+    async def _client(self, session: BackendSession) -> PolytokenClient:
+        self._require_provider(session)
+        existing = self._clients.get(session.session_id)
+        if existing is not None:
+            return existing
+        record = await self._resolve_record(session)
+        credential = DaemonCredential.load(record.credential_file_path)
+        client = PolytokenClient(record.port, credential)
+        self._clients[session.session_id] = client
+        return client
+
+    async def _resolve_record(
+        self,
+        session: BackendSession,
+    ) -> PolytokenSessionRecord:
+        record = await self._supervisor.find_session(session.session_id)
+        if record is not None:
+            return record
+        if not session.endpoint or not session.credential_file:
+            raise PolytokenBackendError(
+                f"session {session.session_id} is not live and lacks "
+                "connection metadata"
+            )
+        parsed = urlparse(session.endpoint)
+        if parsed.hostname not in {"127.0.0.1", "localhost"}:
+            raise PolytokenBackendError(
+                f"session {session.session_id} endpoint is not loopback"
+            )
+        if parsed.port is None:
+            raise PolytokenBackendError(
+                f"session {session.session_id} endpoint has no port"
+            )
+        return PolytokenSessionRecord(
+            session_id=session.session_id,
+            port=parsed.port,
+            pid=0,
+            project_path=session.cwd,
+            credential_file_path=session.credential_file,
+        )
+
+    async def _drop_client(self, session_id: str) -> None:
+        client = self._clients.pop(session_id, None)
+        if client is not None:
+            await client.close()
+
+    @staticmethod
+    def _require_provider(session: BackendSession) -> None:
+        if session.provider != "polytoken":
+            raise PolytokenBackendError(
+                f"cannot use {session.provider!r} session with Polytoken backend"
+            )

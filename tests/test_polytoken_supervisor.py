@@ -11,6 +11,7 @@ from bridge.polytoken_supervisor import (
     PolytokenSupervisorError,
     parse_session_registry,
 )
+from bridge.backends import BackendSession
 
 
 def session_row(**overrides: object) -> dict[str, object]:
@@ -110,3 +111,93 @@ async def test_spawn_rejects_port_mismatch(tmp_path: Path) -> None:
 
     with pytest.raises(PolytokenSupervisorError, match="port"):
         await PolytokenSupervisor(runner=runner).spawn(str(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_resume_launches_headless_daemon_and_rediscovers(
+    tmp_path: Path,
+) -> None:
+    credential = tmp_path / "credential.json"
+    credential.write_text("{}")
+    results = deque(
+        [
+            CommandResult(0, "[]", ""),
+            CommandResult(
+                0,
+                (
+                    '[{"session_id":"s-1","port":4123,"pid":91,'
+                    f'"project_path":"{tmp_path}",'
+                    f'"credential_file_path":"{credential}"}}]'
+                ),
+                "",
+            ),
+        ]
+    )
+    launched: list[list[str]] = []
+
+    async def runner(_argv: list[str], _cwd: str | None) -> CommandResult:
+        return results.popleft()
+
+    class Process:
+        def terminate(self) -> None:
+            raise AssertionError("successful resume must not terminate")
+
+        async def wait(self) -> int:
+            return 0
+
+    async def launcher(argv: list[str]) -> Process:
+        launched.append(argv)
+        return Process()
+
+    supervisor = PolytokenSupervisor(
+        runner=runner,
+        launcher=launcher,
+        global_config_dir="/config",
+    )
+    record = await supervisor.resume(
+        BackendSession(
+            provider="polytoken",
+            session_id="s-1",
+            cwd=str(tmp_path),
+            credential_file=str(credential),
+        )
+    )
+    assert record.port == 4123
+    assert launched == [
+        [
+            "polytoken",
+            "daemon",
+            "--resume",
+            "--session-id",
+            "s-1",
+            "--project-dir",
+            str(tmp_path),
+            "--credential-file",
+            str(credential),
+            "--global-config-dir",
+            "/config",
+        ]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_kill_targets_only_registry_pid() -> None:
+    killed: list[tuple[int, int]] = []
+
+    async def runner(_argv: list[str], _cwd: str | None) -> CommandResult:
+        return CommandResult(
+            0,
+            (
+                '[{"session_id":"s-1","port":4123,"pid":91,'
+                '"project_path":"/project",'
+                '"credential_file_path":"/sessions/s-1/credential.json"}]'
+            ),
+            "",
+        )
+
+    supervisor = PolytokenSupervisor(
+        runner=runner,
+        killer=lambda pid, sig: killed.append((pid, sig)),
+    )
+    assert await supervisor.kill("s-1") is True
+    assert killed and killed[0][0] == 91
