@@ -14,6 +14,7 @@ from aiohttp import web
 
 from bridge import weft
 from bridge.approvals import ApprovalRouter
+from bridge.authorization import DiscordAuthorizer
 from bridge.bot import Bot, BotNotReady
 from bridge.listener import Listener, _PendingAsk
 from bridge.secrets import Secrets
@@ -454,15 +455,38 @@ async def serve(secrets: Secrets, *, host: str = "127.0.0.1", port: int = 8787) 
     Opens the database for session persistence and instantiates ThreadRegistry.
     """
     listener = Listener()
+    authorizer = DiscordAuthorizer.from_env()
     zellij = ZellijManager()
-    await zellij.ensure_session_alive()
+    backend_name = os.environ.get("BRIDGE_BACKEND", "claude").strip().lower()
+    backend = None
+    if backend_name == "claude":
+        await zellij.ensure_session_alive()
+    elif backend_name == "polytoken":
+        from bridge.polytoken_backend import PolytokenBackend
+
+        backend = await PolytokenBackend.create()
+        logger.info(
+            "Polytoken backend ready (diagnostic version=%s)",
+            backend.capabilities.version,
+        )
+    else:
+        raise RuntimeError(
+            f"unsupported BRIDGE_BACKEND={backend_name!r}; "
+            "expected 'claude' or 'polytoken'"
+        )
 
     conn = await state.open_db()
     # Best-effort tee of approval decisions into Weft's calibration dial.
     # Returns None (tee disabled) if Weft isn't configured on this machine.
     weft_client = weft.WeftCalibrationClient.from_env_or_config()
     approval_router = ApprovalRouter(None, conn, weft_client=weft_client)
-    task_registry = TaskRegistry(conn, None, zellij, approval_router)
+    task_registry = TaskRegistry(
+        conn,
+        None,
+        zellij,
+        approval_router,
+        backend=backend,
+    )
     await task_registry.load_from_db(reconcile_with_zellij=True)
 
     # Dispatcher closures call into approval_router/task_registry; both are
@@ -481,7 +505,13 @@ async def serve(secrets: Secrets, *, host: str = "127.0.0.1", port: int = 8787) 
             return
         await approval_router.resolve_tui_by_reaction(payload.message_id, str(payload.emoji), user_is_self_bot)
 
-    bot = Bot(secrets.bot_token, secrets.channel_id, on_message=_dispatch_message, on_reaction=_on_reaction_dispatch)
+    bot = Bot(
+        secrets.bot_token,
+        secrets.channel_id,
+        on_message=_dispatch_message,
+        on_reaction=_on_reaction_dispatch,
+        authorizer=authorizer,
+    )
     bot_holder["bot"] = bot
 
     approval_router.bind_bot(bot)
@@ -512,6 +542,7 @@ async def serve(secrets: Secrets, *, host: str = "127.0.0.1", port: int = 8787) 
         await asyncio.sleep(0.1)
     # Bot is ready — drain any reconciliation notices staged by load_from_db.
     await task_registry.flush_startup_notices()
+    task_registry.start_backend_event_consumers()
     guild_id = bot.channel.guild.id  # type: ignore[union-attr]
     guild = discord.Object(id=guild_id)
     tree.copy_global_to(guild=guild)  # registers globally to this guild for instant sync
@@ -591,6 +622,9 @@ async def serve(secrets: Secrets, *, host: str = "127.0.0.1", port: int = 8787) 
             await sweep_task
         with contextlib.suppress(asyncio.CancelledError):
             await watchdog_task
+        await task_registry.shutdown_backend_event_consumers()
         await bot.close()
+        if backend is not None:
+            await backend.close()
         await runner.cleanup()
         await state.close_db(conn)

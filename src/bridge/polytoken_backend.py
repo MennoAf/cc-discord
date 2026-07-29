@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from urllib.parse import urlparse
 
 from bridge.backends import (
+    BackendError,
     BackendCapabilities,
     BackendEvent,
     BackendSession,
@@ -26,7 +27,7 @@ from bridge.polytoken_supervisor import (
 )
 
 
-class PolytokenBackendError(RuntimeError):
+class PolytokenBackendError(BackendError):
     """The Polytoken backend could not fulfill a task operation."""
 
 
@@ -106,9 +107,20 @@ class PolytokenBackend(TaskBackend):
         return True
 
     async def kill(self, session: BackendSession) -> None:
+        """Terminate through the authenticated daemon endpoint.
+
+        The structured session registry includes a PID, but a stale row can
+        refer to a PID the OS has since reused. Authentication binds this
+        request to the intended daemon and is therefore the safe hard-stop
+        boundary. If the daemon is unreachable we surface the failure instead
+        of signalling an unverified process.
+        """
+
         self._require_provider(session)
-        await self._supervisor.kill(session.session_id)
-        await self._drop_client(session.session_id)
+        try:
+            await (await self._client(session)).terminate()
+        finally:
+            await self._drop_client(session.session_id)
 
     async def set_model(
         self,
@@ -121,6 +133,20 @@ class PolytokenBackend(TaskBackend):
 
     async def set_facet(self, session: BackendSession, facet: str) -> None:
         await (await self._client(session)).set_facet(facet)
+
+    async def set_effort(
+        self,
+        session: BackendSession,
+        effort: str,
+    ) -> None:
+        state = await self.state(session)
+        active_model = state.get("active_model")
+        if not isinstance(active_model, str) or not active_model:
+            raise PolytokenBackendError(
+                "Polytoken state has no active_model; cannot change effort "
+                "without guessing a model"
+            )
+        await self.set_model(session, active_model, effort=effort)
 
     async def respond_interrogative(
         self,

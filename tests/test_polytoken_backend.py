@@ -82,3 +82,32 @@ async def test_rejects_wrong_provider_session(tmp_path: Path) -> None:
                 cwd=str(tmp_path),
             )
         )
+
+
+@pytest.mark.asyncio
+async def test_kill_uses_authenticated_daemon_termination(tmp_path: Path) -> None:
+    instance = backend(tmp_path)
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.terminated = False
+            self.closed = False
+
+        async def terminate(self) -> None:
+            self.terminated = True
+
+        async def close(self) -> None:
+            self.closed = True
+
+    client = FakeClient()
+    instance._clients["s-1"] = client  # type: ignore[assignment]
+    await instance.kill(
+        BackendSession(
+            provider="polytoken",
+            session_id="s-1",
+            cwd=str(tmp_path),
+        )
+    )
+
+    assert client.terminated is True
+    assert client.closed is True

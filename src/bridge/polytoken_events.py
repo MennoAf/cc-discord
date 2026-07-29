@@ -169,6 +169,7 @@ class PolytokenEventTranslator:
             "content_block_delta": self._content_block_delta,
             "content_block_start": self._content_block_start,
             "content_block_stop": self._content_block_stop,
+            "heartbeat": self._ignore,
             "interrogative": self._interrogative,
             "message_complete": self._message_complete,
             "message_start": self._message_start,
@@ -183,6 +184,12 @@ class PolytokenEventTranslator:
         if handler is None:
             return UnknownEvent(event_type=event_type, raw_event=dict(event))
         return handler(event)
+
+    @staticmethod
+    def _ignore(_event: dict[str, Any]) -> None:
+        """Consume a known event that has no bridge-facing side effect."""
+
+        return None
 
     def _content_block_start(self, event: dict[str, Any]) -> None:
         index = _integer(event.get("block_index"))

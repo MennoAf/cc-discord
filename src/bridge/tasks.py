@@ -19,8 +19,32 @@ import discord
 
 import bridge as _bridge_pkg
 from bridge import tool_summary, transcript, usage, voice
+from bridge.backends import (
+    BackendError,
+    BackendEvent,
+    BackendSession,
+    TaskBackend,
+)
 from bridge.bot import BotNotReady
+from bridge.gosling_polytoken import normalize_tool_event
 from bridge.listener import MessageLike
+from bridge.polytoken_events import (
+    AskUserQuestions,
+    AssistantText,
+    AssistantThinking,
+    InterrogativeRequested,
+    ModelFailed,
+    PermissionRequested,
+    PolytokenEventTranslator,
+    ReconcileRequired,
+    StateRefreshRequired,
+    ToolCompleted,
+    ToolObserved,
+    TurnCancelled,
+    TurnCompleted,
+    TurnStarted,
+    UnknownEvent,
+)
 from bridge.state import (
     PinRow,
     TaskRow,
@@ -662,6 +686,9 @@ class Task:
     current_transcript_path: str | None
     created_at: int
     last_activity: int
+    provider: str = "claude"
+    backend_endpoint: str | None = None
+    backend_credential_file: str | None = None
     # Assistant-entry uuids whose content has already been streamed to Discord
     # within the current turn. Cleared on UserPromptSubmit / SessionStart so a
     # new turn starts fresh; not persisted across bridge restarts.
@@ -699,6 +726,9 @@ class Task:
             current_transcript_path=row.current_transcript_path,
             created_at=row.created_at,
             last_activity=row.last_activity,
+            provider=row.provider,
+            backend_endpoint=row.backend_endpoint,
+            backend_credential_file=row.backend_credential_file,
         )
 
 
@@ -724,6 +754,7 @@ class TaskRegistry:
         bot: "Bot | None",
         zellij: ZellijManager,
         approval_router: "ApprovalRouter | None" = None,
+        backend: TaskBackend | None = None,
     ) -> None:
         """Initialize with database connection, bot, zellij manager, and optional approval router.
 
@@ -736,6 +767,7 @@ class TaskRegistry:
         self._bot = bot
         self._zellij = zellij
         self._approval_router = approval_router
+        self._backend = backend
         self._by_task_id: dict[str, Task] = {}
         self._by_thread_id: dict[int, Task] = {}
         self._by_session_id: dict[str, Task] = {}
@@ -746,6 +778,8 @@ class TaskRegistry:
         # single Discord message in place instead of posting per-tool lines.
         self._rolling_indicators: dict[str, _RollingToolIndicator] = {}
         self._tui_handler_tasks: dict[str, asyncio.Task] = {}
+        self._backend_event_tasks: dict[str, asyncio.Task] = {}
+        self._backend_translators: dict[str, PolytokenEventTranslator] = {}
         # Per-task locks serializing _stream_assistant_progress so a Stop
         # event can't race a still-in-flight PostToolUse streamer (which
         # was causing both duplicate messages AND, after the fix for
@@ -771,6 +805,22 @@ class TaskRegistry:
         """Attach the Bot instance after construction. Called once by
         `server.serve` after the Bot is created."""
         self._bot = bot
+
+    def start_backend_event_consumers(self) -> None:
+        """Start provider consumers after Discord has reported ready."""
+
+        for task in self._by_task_id.values():
+            if task.provider == "polytoken" and task.status in {
+                "running",
+                "spawning",
+            }:
+                self._start_backend_events(task)
+
+    async def shutdown_backend_event_consumers(self) -> None:
+        """Cancel all provider consumers without terminating their daemons."""
+
+        for task_id in list(self._backend_event_tasks):
+            await self._cancel_backend_events(task_id)
 
     @staticmethod
     def _notify_mention_prefix() -> str:
@@ -806,18 +856,32 @@ class TaskRegistry:
                 await self._index(Task.from_row(row))
             return
 
-        try:
-            live_panes = await self._zellij.list_panes()
-            live_pane_ids = {p["id"] for p in live_panes if not p.get("exited", False)}
-        except ZellijError:
-            logger.exception("failed to query zellij during recovery; assuming all panes alive")
-            # Defensive: set live_pane_ids to all pane IDs we know about, so they're kept as-is
-            live_pane_ids = {row.zellij_pane_id for row in rows if row.zellij_pane_id}
+        claude_rows = [row for row in rows if row.provider == "claude"]
+        live_pane_ids: set[str | None] = set()
+        if claude_rows:
+            try:
+                live_panes = await self._zellij.list_panes()
+                live_pane_ids = {
+                    p["id"] for p in live_panes if not p.get("exited", False)
+                }
+            except ZellijError:
+                logger.exception(
+                    "failed to query zellij during recovery; "
+                    "assuming all Claude panes alive"
+                )
+                live_pane_ids = {
+                    row.zellij_pane_id
+                    for row in claude_rows
+                    if row.zellij_pane_id
+                }
 
         recovered_live_tasks: list[Task] = []
 
         for row in rows:
             task = Task.from_row(row)
+            if task.provider == "polytoken":
+                await self._reconcile_polytoken_startup(task)
+                continue
             # If task has no pane_id, it's mid-spawn; keep it loaded as-is
             if not task.zellij_pane_id:
                 await self._index(task)
@@ -857,6 +921,53 @@ class TaskRegistry:
                 ],
                 "archive": False,
             })
+
+    async def _reconcile_polytoken_startup(self, task: Task) -> None:
+        """Confirm persisted Polytoken connection metadata without a model call."""
+
+        if self._backend is None:
+            logger.info(
+                "left Polytoken task %s dormant because the active backend "
+                "is Claude",
+                task.task_id[:8],
+            )
+            return
+        try:
+            await self._backend.state(self._backend_session(task))
+        except BackendError as exc:
+            logger.warning(
+                "Polytoken task %s is not reachable during recovery: %s",
+                task.task_id[:8],
+                exc,
+            )
+            task.status = "crashed"
+            task.last_activity = int(time.time())
+            await self._index(task)
+            await self._persist(task)
+            self._pending_startup_notices.append({
+                "task_id": task.task_id,
+                "thread_id": task.thread_id,
+                "messages": [
+                    "💥 Bridge restarted; this task's Polytoken daemon "
+                    "is not reachable",
+                    "🛡 ❌ Any pending approval was denied "
+                    "(bridge restarted)",
+                ],
+                "archive": True,
+            })
+            return
+        task.status = "running"
+        await self._index(task)
+        await self._persist(task)
+        self._pending_startup_notices.append({
+            "task_id": task.task_id,
+            "thread_id": task.thread_id,
+            "messages": [
+                "ℹ Bridge reattached to the existing Polytoken session; "
+                "any pending approval was denied during restart",
+            ],
+            "archive": False,
+        })
 
     async def flush_startup_notices(self) -> None:
         """Post and archive notices staged during reconcile. Caller must invoke
@@ -928,7 +1039,415 @@ class TaskRegistry:
             zellij_pane_id=task.zellij_pane_id,
             current_claude_session_id=task.current_claude_session_id,
             current_transcript_path=task.current_transcript_path,
+            provider=task.provider,
+            backend_endpoint=task.backend_endpoint,
+            backend_credential_file=task.backend_credential_file,
         )
+
+    def _backend_session(self, task: Task) -> BackendSession:
+        if (
+            task.provider == "claude"
+            or task.current_claude_session_id is None
+        ):
+            raise TaskNotFound(
+                f"task {task.task_id[:8]} has no provider session"
+            )
+        return BackendSession(
+            provider=task.provider,
+            session_id=task.current_claude_session_id,
+            cwd=task.cwd,
+            endpoint=task.backend_endpoint,
+            credential_file=task.backend_credential_file,
+        )
+
+    def _start_backend_events(self, task: Task) -> None:
+        if self._backend is None or task.provider == "claude":
+            return
+        existing = self._backend_event_tasks.get(task.task_id)
+        if existing is not None and not existing.done():
+            return
+        consumer = asyncio.create_task(
+            self._consume_backend_events(task.task_id),
+            name=f"polytoken-events-{task.task_id[:8]}",
+        )
+        self._backend_event_tasks[task.task_id] = consumer
+
+    async def _cancel_backend_events(self, task_id: str) -> None:
+        consumer = self._backend_event_tasks.pop(task_id, None)
+        self._backend_translators.pop(task_id, None)
+        if consumer is None or consumer.done():
+            return
+        consumer.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await consumer
+
+    async def _consume_backend_events(self, task_id: str) -> None:
+        translator = self._backend_translators.setdefault(
+            task_id,
+            PolytokenEventTranslator(),
+        )
+        reconnect_delay = 0.25
+        while True:
+            task = self.get_by_task_id(task_id)
+            if (
+                task is None
+                or task.status not in {"running", "spawning"}
+                or self._backend is None
+            ):
+                return
+            session = self._backend_session(task)
+            try:
+                async for envelope in self._backend.events(
+                    session,
+                    after_sequence=translator.last_sequence,
+                ):
+                    reconnect_delay = 0.25
+                    for action in translator.translate(envelope):
+                        await self._handle_backend_action(task, action)
+            except asyncio.CancelledError:
+                raise
+            except BackendError as exc:
+                logger.warning(
+                    "Polytoken event stream disconnected for task %s: %s",
+                    task.task_id[:8],
+                    exc,
+                )
+            except (discord.HTTPException, BotNotReady) as exc:
+                logger.warning(
+                    "Discord delivery failed for Polytoken task %s: %s",
+                    task.task_id[:8],
+                    exc,
+                )
+            await asyncio.sleep(reconnect_delay)
+            reconnect_delay = min(reconnect_delay * 2, 5.0)
+
+    async def _handle_backend_action(
+        self,
+        task: Task,
+        action: object,
+    ) -> None:
+        if isinstance(action, AssistantText):
+            policy = await self._policy_for(task)
+            if policy.show_prose:
+                await self._bot.post(action.text, thread_id=task.thread_id)
+        elif isinstance(action, AssistantThinking):
+            policy = await self._policy_for(task)
+            if policy.show_thinking:
+                await self._bot.post(
+                    self._format_thinking(action.text),
+                    thread_id=task.thread_id,
+                )
+        elif isinstance(action, ToolObserved):
+            observation = normalize_tool_event(action)
+            logger.info(
+                "Gosling observation: harness=%s phase=%s call=%s tool=%s",
+                observation.harness,
+                observation.phase,
+                observation.call_id,
+                observation.tool_name,
+            )
+        elif isinstance(action, ToolCompleted):
+            observation = normalize_tool_event(action)
+            logger.info(
+                "Gosling observation: harness=%s phase=%s call=%s tool=%s",
+                observation.harness,
+                observation.phase,
+                observation.call_id,
+                observation.tool_name,
+            )
+            await self._handle_backend_tool_result(task, action)
+        elif isinstance(action, PermissionRequested):
+            await self._handle_backend_permission(task, action)
+        elif isinstance(action, AskUserQuestions):
+            await self._handle_backend_questions(task, action)
+        elif isinstance(action, InterrogativeRequested):
+            await self._handle_backend_interrogative(task, action)
+        elif isinstance(action, ReconcileRequired):
+            await self._reconcile_backend_history(task, action.reason)
+        elif isinstance(action, StateRefreshRequired):
+            await self._backend.state(self._backend_session(task))
+        elif isinstance(action, ModelFailed):
+            await self._bot.post(
+                f"❌ Polytoken model error: {action.error}",
+                thread_id=task.thread_id,
+            )
+        elif isinstance(action, TurnCancelled):
+            await self._stop_typing(task.task_id)
+            await self._bot.post(
+                f"⏹ Turn cancelled: {action.reason}",
+                thread_id=task.thread_id,
+            )
+        elif isinstance(action, TurnStarted):
+            await self._start_typing(task)
+        elif isinstance(action, TurnCompleted):
+            await self._stop_typing(task.task_id)
+        elif isinstance(action, UnknownEvent):
+            logger.info(
+                "unhandled Polytoken event type=%s keys=%s",
+                action.event_type,
+                sorted(action.raw_event),
+            )
+
+    async def _handle_backend_tool_result(
+        self,
+        task: Task,
+        action: ToolCompleted,
+    ) -> None:
+        observation = normalize_tool_event(action)
+        response: dict[str, object] = {}
+        if action.content:
+            response["error" if action.is_error else "stdout"] = action.content
+        if action.is_error:
+            response["is_error"] = True
+        line = tool_summary.summarize(
+            observation.tool_name,
+            observation.tool_input,
+            response,
+        )
+        policy = await self._policy_for(task)
+        if policy.mode == "light":
+            self._rolling_for(task).append(observation.tool_name)
+        elif policy.show_tool_lines or action.is_error:
+            self._agg_for(task).append(line)
+        diff = tool_summary.diff_block(
+            observation.tool_name,
+            observation.tool_input,
+        )
+        if diff and policy.show_tool_diffs:
+            await self._bot.post(diff, thread_id=task.thread_id)
+
+    async def _handle_backend_permission(
+        self,
+        task: Task,
+        action: PermissionRequested,
+    ) -> None:
+        if self._backend is None:
+            return
+        granted = False
+        if (
+            self._approval_router is not None
+            and isinstance(action.tool_input, dict)
+        ):
+            normalized = normalize_tool_event(
+                ToolObserved(
+                    call_id=action.tool_use_id,
+                    name=action.tool_name,
+                    tool_input=action.tool_input,
+                )
+            )
+            decision, _reason = await self._approval_router.request_permission(
+                request_id=action.interrogative_id,
+                task_id=task.task_id,
+                thread_id=task.thread_id,
+                tool_name=normalized.tool_name,
+                tool_input=normalized.tool_input,
+            )
+            granted = decision == "allow"
+        else:
+            logger.warning(
+                "denying Polytoken permission %s: unsupported tool input",
+                action.interrogative_id,
+            )
+        await self._backend.respond_interrogative(
+            self._backend_session(task),
+            action.interrogative_id,
+            {"kind": "permission_answer", "granted": granted},
+        )
+
+    async def _handle_backend_questions(
+        self,
+        task: Task,
+        action: AskUserQuestions,
+    ) -> None:
+        if self._backend is None:
+            return
+        if self._approval_router is None:
+            await self._backend.respond_interrogative(
+                self._backend_session(task),
+                action.interrogative_id,
+                {"kind": "cancel"},
+            )
+            return
+        answers: list[dict[str, object]] = []
+        for question in action.questions:
+            answer = await self._ask_backend_question(task, action, question)
+            answers.append(answer)
+        await self._backend.respond_interrogative(
+            self._backend_session(task),
+            action.interrogative_id,
+            {"kind": "ask_user_question_answers", "answers": answers},
+        )
+
+    async def _ask_backend_question(
+        self,
+        task: Task,
+        action: AskUserQuestions,
+        question: dict[str, object],
+    ) -> dict[str, object]:
+        question_id = question.get("id")
+        text = question.get("question")
+        mode = question.get("mode")
+        if not isinstance(question_id, str) or not isinstance(text, str):
+            return {"question_id": str(question_id or "")}
+        options = question.get("options")
+        option_rows = (
+            [item for item in options if isinstance(item, dict)]
+            if isinstance(options, list)
+            else []
+        )
+        labels = [
+            item.get("label")
+            for item in option_rows
+            if isinstance(item.get("label"), str)
+        ]
+        option_ids = [
+            item.get("id")
+            for item in option_rows
+            if isinstance(item.get("id"), str)
+        ]
+        if len(labels) != len(option_rows) or len(option_ids) != len(
+            option_rows
+        ):
+            return {"question_id": question_id}
+        kind = (
+            "multi_select"
+            if mode == "multi_select"
+            else "ask_question"
+            if mode == "single_select"
+            else "free_text"
+        )
+        body_lines = [f"❓ **{text}**"]
+        for index, label in enumerate(labels, 1):
+            body_lines.append(f"{index}. {label}")
+        answer, source = await self._approval_router.request_tui_answer(
+            request_id=f"{action.interrogative_id}:{question_id}",
+            task_id=task.task_id,
+            thread_id=task.thread_id,
+            pane_id=task.current_claude_session_id or "",
+            kind=kind,
+            prompt_body="\n".join(body_lines),
+            options=labels,
+        )
+        if source in {"timeout", "post_failed", "cancelled"}:
+            return {"question_id": question_id}
+        if kind == "multi_select" and isinstance(answer, list):
+            selected = [
+                option_ids[index]
+                for index in answer
+                if isinstance(index, int) and 0 <= index < len(option_ids)
+            ]
+            return {
+                "question_id": question_id,
+                "selected_option_ids": selected,
+            }
+        if kind == "ask_question" and isinstance(answer, str):
+            try:
+                selected_index = int(answer) - 1
+            except ValueError:
+                return {"question_id": question_id, "free_text": answer}
+            if 0 <= selected_index < len(option_ids):
+                return {
+                    "question_id": question_id,
+                    "selected_option_ids": [option_ids[selected_index]],
+                }
+        return {
+            "question_id": question_id,
+            "free_text": str(answer),
+        }
+
+    async def _handle_backend_interrogative(
+        self,
+        task: Task,
+        action: InterrogativeRequested,
+    ) -> None:
+        if self._backend is None:
+            return
+        if self._approval_router is None:
+            await self._backend.respond_interrogative(
+                self._backend_session(task),
+                action.interrogative_id,
+                {"kind": "cancel"},
+            )
+            return
+        answer, source = await self._approval_router.request_tui_answer(
+            request_id=action.interrogative_id,
+            task_id=task.task_id,
+            thread_id=task.thread_id,
+            pane_id=task.current_claude_session_id or "",
+            kind="free_text",
+            prompt_body=f"❓ {action.question}",
+        )
+        response: dict[str, object]
+        if source in {"timeout", "post_failed", "cancelled"}:
+            response = {"kind": "cancel"}
+        elif action.interrogative_type == "confirmation":
+            response = {
+                "kind": "confirmation_answer",
+                "confirmed": str(answer).strip().lower()
+                in {"1", "yes", "y", "true", "confirm"},
+            }
+        elif action.interrogative_type == "clarification":
+            response = {
+                "kind": "clarification_text",
+                "text": str(answer),
+            }
+        elif action.interrogative_type == "capability":
+            response = {
+                "kind": "capability_answer",
+                "granted": str(answer).strip().lower()
+                in {"1", "yes", "y", "true", "allow"},
+            }
+        else:
+            response = {"kind": "cancel"}
+        await self._backend.respond_interrogative(
+            self._backend_session(task),
+            action.interrogative_id,
+            response,
+        )
+
+    async def _reconcile_backend_history(
+        self,
+        task: Task,
+        reason: str,
+    ) -> None:
+        if self._backend is None:
+            return
+        history = await self._backend.history(self._backend_session(task))
+        logger.warning(
+            "reconciled Polytoken history after %s for task %s "
+            "(keys=%s)",
+            reason,
+            task.task_id[:8],
+            sorted(history),
+        )
+        await self._bot.post(
+            "⚠️ Detected a gap in Polytoken's event stream. "
+            "Durable history and session state were re-read; some "
+            "intermediate live output may be missing.",
+            thread_id=task.thread_id,
+        )
+        state = await self._backend.state(self._backend_session(task))
+        pending = state.get("pending_interrogatives")
+        if not isinstance(pending, list):
+            return
+        translator = self._backend_translators.get(task.task_id)
+        if translator is None:
+            return
+        for raw_event in pending:
+            if not isinstance(raw_event, dict):
+                continue
+            event_type = raw_event.get("type")
+            if not isinstance(event_type, str):
+                continue
+            for pending_action in translator.translate(
+                BackendEvent(
+                    sequence=None,
+                    session_id=task.current_claude_session_id,
+                    event_type=event_type,
+                    payload=raw_event,
+                )
+            ):
+                await self._handle_backend_action(task, pending_action)
 
     def _build_spawn_env(self, task_id: str) -> dict[str, str]:
         """Bridge-specific env vars to inject into a spawned claude.
@@ -1224,6 +1743,11 @@ class TaskRegistry:
 
         # Persist row with status='spawning'
         now = int(time.time())
+        provider = (
+            self._backend.capabilities.provider
+            if self._backend is not None
+            else "claude"
+        )
         await upsert_task(
             self._conn,
             task_id,
@@ -1233,8 +1757,18 @@ class TaskRegistry:
             zellij_pane_id=None,
             current_claude_session_id=None,
             current_transcript_path=None,
+            provider=provider,
             now=now,
         )
+
+        if self._backend is not None:
+            return await self._spawn_backend_task(
+                task_id=task_id,
+                thread_id=thread_id,
+                cwd=cwd,
+                created_at=now,
+                channel_id=channel_id,
+            )
 
         # Write task-scoped settings file with bridge hooks
         settings_path = _write_task_settings(task_id)
@@ -1333,6 +1867,68 @@ class TaskRegistry:
 
         return task
 
+    async def _spawn_backend_task(
+        self,
+        *,
+        task_id: str,
+        thread_id: int,
+        cwd: str,
+        created_at: int,
+        channel_id: int | None,
+    ) -> Task:
+        if self._backend is None:
+            raise TaskSpawnError("provider backend is not configured")
+        try:
+            session = await self._backend.spawn(cwd)
+        except (OSError, RuntimeError) as exc:
+            logger.exception(
+                "provider spawn failed for task %s",
+                task_id,
+            )
+            await upsert_task(
+                self._conn,
+                task_id,
+                thread_id,
+                cwd,
+                "crashed",
+                provider=self._backend.capabilities.provider,
+            )
+            try:
+                await self._bot.post(
+                    f"💥 {self._backend.capabilities.provider} task failed "
+                    "to spawn. Check the bridge daemon log.",
+                    thread_id=thread_id,
+                )
+            except (BotNotReady, discord.HTTPException):
+                logger.exception(
+                    "failed to post provider spawn failure for task %s",
+                    task_id,
+                )
+            if channel_id is None:
+                await self._archive_thread(thread_id)
+            raise TaskSpawnError(str(exc)) from exc
+
+        now = int(time.time())
+        task = Task(
+            task_id=task_id,
+            thread_id=thread_id,
+            zellij_pane_id=None,
+            cwd=cwd,
+            status="running",
+            current_claude_session_id=session.session_id,
+            current_transcript_path=None,
+            created_at=created_at,
+            last_activity=now,
+            provider=session.provider,
+            backend_endpoint=session.endpoint,
+            backend_credential_file=session.credential_file,
+        )
+        await self._index(task)
+        await self._persist(task)
+        if self._bot is not None:
+            self._start_backend_events(task)
+        return task
+
     async def maybe_route_message(self, msg: MessageLike) -> bool:
         """If msg is in a task-bound thread, write to its zellij pane and return True.
         Otherwise return False so the caller falls through to the existing /v1/ask listener.
@@ -1354,6 +1950,8 @@ class TaskRegistry:
 
         if task is None:
             return False
+        if task.provider != "claude":
+            return await self._route_backend_message(task, msg)
         if task.zellij_pane_id is None:
             # Task is mid-spawn; treat as no-op so the message goes to the /v1/ask listener
             # (which will also drop it; net effect: silent ignore — fine).
@@ -1428,6 +2026,61 @@ class TaskRegistry:
         )
         if not await self._write_with_retry(task, combined + "\n"):
             return True  # error already surfaced to the thread
+        task.last_activity = int(time.time())
+        await self._persist(task)
+        return True
+
+    async def _route_backend_message(
+        self,
+        task: Task,
+        msg: MessageLike,
+    ) -> bool:
+        if self._backend is None:
+            logger.error(
+                "task %s uses provider %s but no backend is configured",
+                task.task_id[:8],
+                task.provider,
+            )
+            return True
+        if task.status not in {"running", "spawning"}:
+            return True
+        text = (msg.content or "").rstrip()
+        attachment_paths = (
+            await self._save_attachments(task.task_id, msg)
+            if msg.attachments
+            else []
+        )
+        parts: list[str] = [text] if text else []
+        for path in attachment_paths:
+            if voice.is_audio_path(path):
+                transcript_text = await voice.transcribe(path)
+                if transcript_text:
+                    parts.append(f"[voice memo] {transcript_text}")
+                else:
+                    parts.append(
+                        "[voice memo received — transcription unavailable; "
+                        f"raw file: {path}]"
+                    )
+            else:
+                parts.append(f"[attached: {path}]")
+        if not parts:
+            return True
+        prompt = " ".join(parts)
+        try:
+            await self._backend.prompt(
+                self._backend_session(task),
+                prompt,
+            )
+        except BackendError as exc:
+            logger.exception(
+                "failed to deliver prompt to task %s",
+                task.task_id[:8],
+            )
+            await self._bot.post(
+                f"⚠ Couldn't deliver your message to Polytoken: {exc}",
+                thread_id=task.thread_id,
+            )
+            return True
         task.last_activity = int(time.time())
         await self._persist(task)
         return True
@@ -3190,6 +3843,15 @@ class TaskRegistry:
         if task is None:
             logger.warning("write_initial_prompt: task_id %s not found", task_id)
             return
+        if task.provider != "claude":
+            if self._backend is None:
+                raise TaskSpawnError(
+                    f"task {task.task_id[:8]} backend is unavailable"
+                )
+            await self._backend.prompt(self._backend_session(task), prompt)
+            task.last_activity = int(time.time())
+            await self._persist(task)
+            return
         if task.zellij_pane_id is None:
             logger.warning("write_initial_prompt: task %s has no pane_id", task_id)
             return
@@ -3280,6 +3942,18 @@ class TaskRegistry:
         task = self.get_by_task_id(task_id)
         if task is None:
             raise TaskNotFound(f"task {task_id[:8]} not found")
+        if task.provider != "claude":
+            if self._backend is None:
+                raise TaskSpawnError(
+                    f"task {task.task_id[:8]} backend is unavailable"
+                )
+            text = f"/{skill_name}"
+            if args:
+                text += f" {args}"
+            await self._backend.prompt(self._backend_session(task), text)
+            task.last_activity = int(time.time())
+            await self._persist(task)
+            return
         if task.zellij_pane_id is None:
             raise TaskSpawnError(f"task {task_id[:8]} has no pane yet")
         text = f"/{skill_name}"
@@ -3295,12 +3969,83 @@ class TaskRegistry:
         adjusts the session effort level. Raises TaskNotFound if the task
         isn't tracked or TaskSpawnError if the pane isn't ready yet.
         """
+        if not level.strip():
+            raise TaskSpawnError("effort cannot be empty")
         task = self.get_by_task_id(task_id)
         if task is None:
             raise TaskNotFound(f"task {task_id[:8]} not found")
+        if task.provider != "claude":
+            if self._backend is None:
+                raise TaskSpawnError(
+                    f"task {task.task_id[:8]} backend is unavailable"
+                )
+            await self._backend.set_effort(
+                self._backend_session(task),
+                level,
+            )
+            task.last_activity = int(time.time())
+            await self._persist(task)
+            return
         if task.zellij_pane_id is None:
             raise TaskSpawnError(f"task {task_id[:8]} has no pane yet")
         await self._zellij.write_to_pane(task.zellij_pane_id, f"/effort {level}\n")
+        task.last_activity = int(time.time())
+        await self._persist(task)
+
+    async def set_model(
+        self,
+        task_id: str,
+        model: str,
+        *,
+        effort: str | None = None,
+    ) -> None:
+        """Set a task model through its provider-native control."""
+
+        if not model.strip():
+            raise TaskSpawnError("model cannot be empty")
+        task = self.get_by_task_id(task_id)
+        if task is None:
+            raise TaskNotFound(f"task {task_id[:8]} not found")
+        if task.provider != "claude":
+            if self._backend is None:
+                raise TaskSpawnError(
+                    f"task {task.task_id[:8]} backend is unavailable"
+                )
+            await self._backend.set_model(
+                self._backend_session(task),
+                model,
+                effort=effort,
+            )
+        else:
+            if task.zellij_pane_id is None:
+                raise TaskSpawnError(
+                    f"task {task.task_id[:8]} has no pane yet"
+                )
+            command = f"/model {model}"
+            if effort:
+                command += f" {effort}"
+            await self._zellij.write_to_pane(
+                task.zellij_pane_id,
+                command + "\n",
+            )
+        task.last_activity = int(time.time())
+        await self._persist(task)
+
+    async def set_facet(self, task_id: str, facet: str) -> None:
+        """Set the active Polytoken facet for a task."""
+
+        if not facet.strip():
+            raise TaskSpawnError("facet cannot be empty")
+        task = self.get_by_task_id(task_id)
+        if task is None:
+            raise TaskNotFound(f"task {task_id[:8]} not found")
+        if task.provider == "claude":
+            raise TaskSpawnError("/facet requires a Polytoken task")
+        if self._backend is None:
+            raise TaskSpawnError(
+                f"task {task.task_id[:8]} backend is unavailable"
+            )
+        await self._backend.set_facet(self._backend_session(task), facet)
         task.last_activity = int(time.time())
         await self._persist(task)
 
@@ -3315,6 +4060,28 @@ class TaskRegistry:
             key=lambda t: t.last_activity,
             reverse=True,
         )
+
+    async def get_provider_stats(self, task_id: str) -> dict[str, object]:
+        """Return non-secret provider/model/context metadata for `/stats`."""
+
+        task = self.get_by_task_id(task_id)
+        if task is None:
+            raise TaskNotFound(f"task {task_id[:8]} not found")
+        if task.provider == "claude":
+            return {"provider": "claude"}
+        if self._backend is None:
+            raise TaskSpawnError(
+                f"task {task.task_id[:8]} backend is unavailable"
+            )
+        state = await self._backend.state(self._backend_session(task))
+        return {
+            "provider": task.provider,
+            "provider_version": self._backend.capabilities.version,
+            "model": state.get("active_model"),
+            "facet": state.get("active_facet"),
+            "effort": state.get("active_reasoning_effort"),
+            "context_usage": state.get("context_usage"),
+        }
 
     async def stop_task(self, task_id: str, *, timeout: float = 5.0) -> bool:
         """Gracefully stop a task.
@@ -3331,6 +4098,20 @@ class TaskRegistry:
 
         # Guard: already stopped or crashed; idempotent no-op
         if task.status not in {"running", "spawning"}:
+            return True
+
+        if task.provider != "claude":
+            if self._backend is None:
+                raise TaskSpawnError(
+                    f"task {task.task_id[:8]} backend is unavailable"
+                )
+            stopped = await self._backend.stop(
+                self._backend_session(task)
+            )
+            if not stopped:
+                return False
+            await self._mark_stopped(task)
+            await self._cancel_backend_events(task.task_id)
             return True
 
         if task.zellij_pane_id is None:
@@ -3373,6 +4154,35 @@ class TaskRegistry:
 
         # Guard: already stopped or crashed; idempotent no-op
         if task.status not in {"running", "spawning"}:
+            return
+
+        if task.provider != "claude":
+            if self._backend is None:
+                raise TaskSpawnError(
+                    f"task {task.task_id[:8]} backend is unavailable"
+                )
+            await self._backend.kill(self._backend_session(task))
+            task.status = "crashed"
+            task.last_activity = int(time.time())
+            await self._persist(task)
+            await self._archive_thread(task.thread_id)
+            await self._cancel_backend_events(task.task_id)
+            self._by_thread_id.pop(task.thread_id, None)
+            if task.current_claude_session_id:
+                self._by_session_id.pop(
+                    task.current_claude_session_id,
+                    None,
+                )
+            await self._stop_typing(task.task_id)
+            self._aggregators.pop(task.task_id, None)
+            self._rolling_indicators.pop(task.task_id, None)
+            handler_task = self._tui_handler_tasks.pop(task.task_id, None)
+            if handler_task is not None and not handler_task.done():
+                handler_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await handler_task
+            self._streamer_locks.pop(task.task_id, None)
+            _cleanup_task_artifacts(task_id)
             return
 
         if task.zellij_pane_id is not None:
@@ -3419,6 +4229,24 @@ class TaskRegistry:
 
         if task.current_claude_session_id is None:
             raise TaskRestartError("no claude session to resume")
+
+        if task.provider != "claude":
+            if self._backend is None:
+                raise TaskRestartError(
+                    f"{task.provider} backend is unavailable"
+                )
+            resumed = await self._backend.resume(
+                self._backend_session(task)
+            )
+            task.current_claude_session_id = resumed.session_id
+            task.backend_endpoint = resumed.endpoint
+            task.backend_credential_file = resumed.credential_file
+            task.status = "running"
+            task.last_activity = int(time.time())
+            await self._index(task)
+            await self._persist(task)
+            self._start_backend_events(task)
+            return task
 
         pane_id = task.zellij_pane_id
         pane_alive = pane_id is not None and await self._is_pane_alive(pane_id)

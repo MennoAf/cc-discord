@@ -12,6 +12,10 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 
+class BackendError(RuntimeError):
+    """A provider backend rejected or could not complete an operation."""
+
+
 @dataclass(frozen=True)
 class BackendCapabilities:
     """Capabilities discovered from a backend's live contract."""
@@ -68,6 +72,13 @@ class TaskBackend(Protocol):
 
     async def history(self, session: BackendSession) -> dict[str, Any]: ...
 
+    async def respond_interrogative(
+        self,
+        session: BackendSession,
+        interrogative_id: str,
+        response: dict[str, Any],
+    ) -> None: ...
+
     async def stop(self, session: BackendSession) -> bool: ...
 
     async def kill(self, session: BackendSession) -> None: ...
@@ -81,3 +92,9 @@ class TaskBackend(Protocol):
     ) -> None: ...
 
     async def set_facet(self, session: BackendSession, facet: str) -> None: ...
+
+    async def set_effort(
+        self,
+        session: BackendSession,
+        effort: str,
+    ) -> None: ...

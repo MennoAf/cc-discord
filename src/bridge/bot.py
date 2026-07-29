@@ -10,6 +10,8 @@ from typing import Awaitable, Callable, TypeVar
 import aiohttp
 import discord
 
+from bridge.authorization import DiscordAuthorizer
+
 
 _T = TypeVar("_T")
 
@@ -132,6 +134,7 @@ class Bot:
         *,
         on_message: Callable[[discord.Message], Awaitable[None]] | None = None,
         on_reaction: Callable[[discord.RawReactionActionEvent], Awaitable[None]] | None = None,
+        authorizer: DiscordAuthorizer | None = None,
     ) -> None:
         intents = discord.Intents.default()
         # Privileged intent — required for `on_message` payloads to carry
@@ -146,6 +149,7 @@ class Bot:
         self._ready = asyncio.Event()
         self._on_message_cb = on_message
         self._on_reaction_cb = on_reaction
+        self._authorizer = authorizer
         # discord.py registers event handlers by method name.
         self._client.event(self.on_ready)
         if on_message is not None:
@@ -189,8 +193,19 @@ class Bot:
         # Always ignore our own messages
         if msg.author == self._client.user:
             return
+        if not self.is_user_allowed(msg.author.id):
+            logger.warning(
+                "ignored Discord message from non-allowlisted user %s",
+                msg.author.id,
+            )
+            return
         if self._on_message_cb is not None:
             await self._on_message_cb(msg)
+
+    def is_user_allowed(self, user_id: int) -> bool:
+        """Return whether a user may control this bridge instance."""
+
+        return self._authorizer is None or self._authorizer.allows(user_id)
 
     @property
     def is_ready(self) -> bool:
@@ -417,5 +432,11 @@ class Bot:
 
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
         """Called by discord.py on every reaction-add. Bridges to the approval router callback."""
+        if not self.is_user_allowed(payload.user_id):
+            logger.warning(
+                "ignored Discord reaction from non-allowlisted user %s",
+                payload.user_id,
+            )
+            return
         if self._on_reaction_cb is not None:
             await self._on_reaction_cb(payload)

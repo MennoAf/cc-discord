@@ -5,7 +5,15 @@ import pytest
 
 import time
 
-from bridge.state import open_db, close_db, SessionRow, get_session, upsert_session, delete_session
+from bridge.state import (
+    SessionRow,
+    close_db,
+    delete_session,
+    get_session,
+    get_task,
+    open_db,
+    upsert_session,
+)
 
 
 @pytest.mark.asyncio
@@ -347,10 +355,57 @@ class TestTasks:
                 "current_transcript_path",
                 "created_at",
                 "last_activity",
+                "provider",
+                "backend_endpoint",
+                "backend_credential_file",
             }
             assert col_names == expected
         finally:
             await conn.close()
+
+    async def test_existing_tasks_table_migrates_additively(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        """Legacy task data survives provider metadata migration."""
+        db_path = tmp_path / "legacy.db"
+        conn = await aiosqlite.connect(db_path)
+        await conn.execute(
+            """
+            CREATE TABLE tasks (
+                task_id TEXT PRIMARY KEY,
+                thread_id INTEGER NOT NULL,
+                zellij_pane_id TEXT,
+                cwd TEXT NOT NULL,
+                status TEXT NOT NULL,
+                current_claude_session_id TEXT,
+                current_transcript_path TEXT,
+                created_at INTEGER NOT NULL,
+                last_activity INTEGER NOT NULL
+            )
+            """
+        )
+        await conn.execute(
+            """
+            INSERT INTO tasks VALUES (
+                'legacy', 42, 'pane-1', '/project', 'running',
+                'session-1', '/transcript', 10, 11
+            )
+            """
+        )
+        await conn.commit()
+        await conn.close()
+
+        migrated = await open_db(db_path)
+        try:
+            row = await get_task(migrated, "legacy")
+            assert row is not None
+            assert row.provider == "claude"
+            assert row.backend_endpoint is None
+            assert row.backend_credential_file is None
+            assert row.current_claude_session_id == "session-1"
+        finally:
+            await close_db(migrated)
 
     async def test_upsert_task_inserts_new_row(self, tmp_path: Path) -> None:
         """upsert_task inserts a new task row."""

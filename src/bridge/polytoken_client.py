@@ -12,12 +12,12 @@ from typing import Any
 
 import aiohttp
 
-from bridge.backends import BackendEvent
+from bridge.backends import BackendError, BackendEvent
 
 logger = logging.getLogger(__name__)
 
 
-class PolytokenClientError(RuntimeError):
+class PolytokenClientError(BackendError):
     """Base daemon transport or contract error."""
 
     def __init__(

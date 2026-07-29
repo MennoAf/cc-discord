@@ -178,26 +178,3 @@ async def test_resume_launches_headless_daemon_and_rediscovers(
             "/config",
         ]
     ]
-
-
-@pytest.mark.asyncio
-async def test_kill_targets_only_registry_pid() -> None:
-    killed: list[tuple[int, int]] = []
-
-    async def runner(_argv: list[str], _cwd: str | None) -> CommandResult:
-        return CommandResult(
-            0,
-            (
-                '[{"session_id":"s-1","port":4123,"pid":91,'
-                '"project_path":"/project",'
-                '"credential_file_path":"/sessions/s-1/credential.json"}]'
-            ),
-            "",
-        )
-
-    supervisor = PolytokenSupervisor(
-        runner=runner,
-        killer=lambda pid, sig: killed.append((pid, sig)),
-    )
-    assert await supervisor.kill("s-1") is True
-    assert killed and killed[0][0] == 91

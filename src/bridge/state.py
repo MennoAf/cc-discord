@@ -6,6 +6,13 @@ import aiosqlite
 
 DEFAULT_DB_PATH = Path.home() / ".local" / "state" / "claude-discord-bridge" / "state.db"
 
+_TASK_SELECT = (
+    "SELECT task_id, thread_id, zellij_pane_id, cwd, status, "
+    "current_claude_session_id, current_transcript_path, created_at, "
+    "last_activity, provider, backend_endpoint, backend_credential_file "
+    "FROM tasks"
+)
+
 
 @dataclass(frozen=True)
 class SessionRow:
@@ -31,6 +38,26 @@ class TaskRow:
     current_transcript_path: str | None
     created_at: int
     last_activity: int
+    provider: str = "claude"
+    backend_endpoint: str | None = None
+    backend_credential_file: str | None = None
+
+
+def _task_row(row: tuple) -> TaskRow:
+    return TaskRow(
+        task_id=row[0],
+        thread_id=row[1],
+        zellij_pane_id=row[2],
+        cwd=row[3],
+        status=row[4],
+        current_claude_session_id=row[5],
+        current_transcript_path=row[6],
+        created_at=row[7],
+        last_activity=row[8],
+        provider=row[9],
+        backend_endpoint=row[10],
+        backend_credential_file=row[11],
+    )
 
 
 @dataclass(frozen=True)
@@ -106,9 +133,31 @@ async def init_schema(conn: aiosqlite.Connection) -> None:
             current_claude_session_id TEXT,
             current_transcript_path TEXT,
             created_at INTEGER NOT NULL,
-            last_activity INTEGER NOT NULL
+            last_activity INTEGER NOT NULL,
+            provider TEXT NOT NULL DEFAULT 'claude',
+            backend_endpoint TEXT,
+            backend_credential_file TEXT
         )
     """)
+    task_columns = {
+        row[1]
+        for row in await (
+            await conn.execute("PRAGMA table_info(tasks)")
+        ).fetchall()
+    }
+    if "provider" not in task_columns:
+        await conn.execute(
+            "ALTER TABLE tasks ADD COLUMN "
+            "provider TEXT NOT NULL DEFAULT 'claude'"
+        )
+    if "backend_endpoint" not in task_columns:
+        await conn.execute(
+            "ALTER TABLE tasks ADD COLUMN backend_endpoint TEXT"
+        )
+    if "backend_credential_file" not in task_columns:
+        await conn.execute(
+            "ALTER TABLE tasks ADD COLUMN backend_credential_file TEXT"
+        )
     await conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_thread_id ON tasks(thread_id)"
     )
@@ -230,87 +279,49 @@ async def delete_session(conn: aiosqlite.Connection, session_id: str) -> None:
 async def get_task(conn: aiosqlite.Connection, task_id: str) -> TaskRow | None:
     """Retrieve a task row by task_id. Returns None if not found."""
     cursor = await conn.execute(
-        "SELECT task_id, thread_id, zellij_pane_id, cwd, status, current_claude_session_id, current_transcript_path, created_at, last_activity FROM tasks WHERE task_id = ?",
+        _TASK_SELECT + " WHERE task_id = ?",
         (task_id,),
     )
     row = await cursor.fetchone()
     if row is None:
         return None
-    return TaskRow(
-        task_id=row[0],
-        thread_id=row[1],
-        zellij_pane_id=row[2],
-        cwd=row[3],
-        status=row[4],
-        current_claude_session_id=row[5],
-        current_transcript_path=row[6],
-        created_at=row[7],
-        last_activity=row[8],
-    )
+    return _task_row(row)
 
 
 async def get_task_by_thread_id(conn: aiosqlite.Connection, thread_id: int) -> TaskRow | None:
     """Retrieve a task row by thread_id. Returns None if not found."""
     cursor = await conn.execute(
-        "SELECT task_id, thread_id, zellij_pane_id, cwd, status, current_claude_session_id, current_transcript_path, created_at, last_activity FROM tasks WHERE thread_id = ?",
+        _TASK_SELECT + " WHERE thread_id = ?",
         (thread_id,),
     )
     row = await cursor.fetchone()
     if row is None:
         return None
-    return TaskRow(
-        task_id=row[0],
-        thread_id=row[1],
-        zellij_pane_id=row[2],
-        cwd=row[3],
-        status=row[4],
-        current_claude_session_id=row[5],
-        current_transcript_path=row[6],
-        created_at=row[7],
-        last_activity=row[8],
-    )
+    return _task_row(row)
 
 
 async def get_task_by_session_id(conn: aiosqlite.Connection, session_id: str) -> TaskRow | None:
     """Retrieve a task row by current_claude_session_id. Returns None if not found."""
     cursor = await conn.execute(
-        "SELECT task_id, thread_id, zellij_pane_id, cwd, status, current_claude_session_id, current_transcript_path, created_at, last_activity FROM tasks WHERE current_claude_session_id = ?",
+        _TASK_SELECT + " WHERE current_claude_session_id = ?",
         (session_id,),
     )
     row = await cursor.fetchone()
     if row is None:
         return None
-    return TaskRow(
-        task_id=row[0],
-        thread_id=row[1],
-        zellij_pane_id=row[2],
-        cwd=row[3],
-        status=row[4],
-        current_claude_session_id=row[5],
-        current_transcript_path=row[6],
-        created_at=row[7],
-        last_activity=row[8],
-    )
+    return _task_row(row)
 
 
 async def list_active_tasks(conn: aiosqlite.Connection) -> list[TaskRow]:
     """List all active tasks (status 'spawning' or 'running'), ordered by last_activity DESC."""
     cursor = await conn.execute(
-        "SELECT task_id, thread_id, zellij_pane_id, cwd, status, current_claude_session_id, current_transcript_path, created_at, last_activity FROM tasks WHERE status IN ('spawning', 'running') ORDER BY last_activity DESC"
+        _TASK_SELECT
+        + " WHERE status IN ('spawning', 'running')"
+        + " ORDER BY last_activity DESC"
     )
     rows = await cursor.fetchall()
     return [
-        TaskRow(
-            task_id=row[0],
-            thread_id=row[1],
-            zellij_pane_id=row[2],
-            cwd=row[3],
-            status=row[4],
-            current_claude_session_id=row[5],
-            current_transcript_path=row[6],
-            created_at=row[7],
-            last_activity=row[8],
-        )
+        _task_row(row)
         for row in rows
     ]
 
@@ -325,23 +336,47 @@ async def upsert_task(
     zellij_pane_id: str | None = None,
     current_claude_session_id: str | None = None,
     current_transcript_path: str | None = None,
+    provider: str = "claude",
+    backend_endpoint: str | None = None,
+    backend_credential_file: str | None = None,
     now: int | None = None,
 ) -> None:
     """Insert or update a task. Bumps last_activity; preserves created_at on conflict."""
     now_val = now or int(time.time())
     await conn.execute(
         """
-        INSERT INTO tasks (task_id, thread_id, zellij_pane_id, cwd, status, current_claude_session_id, current_transcript_path, created_at, last_activity)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO tasks (
+            task_id, thread_id, zellij_pane_id, cwd, status,
+            current_claude_session_id, current_transcript_path,
+            created_at, last_activity, provider, backend_endpoint,
+            backend_credential_file
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(task_id) DO UPDATE SET
             thread_id=excluded.thread_id,
             zellij_pane_id=excluded.zellij_pane_id,
             status=excluded.status,
             current_claude_session_id=excluded.current_claude_session_id,
             current_transcript_path=excluded.current_transcript_path,
-            last_activity=excluded.last_activity
+            last_activity=excluded.last_activity,
+            provider=excluded.provider,
+            backend_endpoint=excluded.backend_endpoint,
+            backend_credential_file=excluded.backend_credential_file
         """,
-        (task_id, thread_id, zellij_pane_id, cwd, status, current_claude_session_id, current_transcript_path, now_val, now_val),
+        (
+            task_id,
+            thread_id,
+            zellij_pane_id,
+            cwd,
+            status,
+            current_claude_session_id,
+            current_transcript_path,
+            now_val,
+            now_val,
+            provider,
+            backend_endpoint,
+            backend_credential_file,
+        ),
     )
     await conn.commit()
 

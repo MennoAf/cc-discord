@@ -13,6 +13,7 @@ import discord
 from discord import app_commands
 
 from bridge import skills, usage
+from bridge.backends import BackendError
 from bridge.bot import Bot, BotMissingPermission
 from bridge.projects import Project
 from bridge.tasks import (
@@ -34,6 +35,27 @@ class _NotInTaskThread(Exception):
     pass
 
 
+class _AuthorizedCommandTree(app_commands.CommandTree):
+    """Global slash-command authorization gate."""
+
+    def __init__(self, bot: Bot) -> None:
+        super().__init__(bot.client)
+        self._bridge_bot = bot
+
+    async def interaction_check(
+        self,
+        interaction: discord.Interaction,
+    ) -> bool:
+        if self._bridge_bot.is_user_allowed(interaction.user.id):
+            return True
+        if not interaction.response.is_done():
+            await interaction.response.send_message(
+                "❌ You are not authorized to control this bridge.",
+                ephemeral=True,
+            )
+        return False
+
+
 def build_tree(
     bot: Bot,
     registry: TaskRegistry,
@@ -45,7 +67,8 @@ def build_tree(
     BRIDGE_PROJECT_ROOTS at startup. When None or empty, /spawn still
     registers but reports that no roots are configured.
     """
-    tree = app_commands.CommandTree(bot.client)
+    tree = _AuthorizedCommandTree(bot)
+
     projects_list: list[Project] = list(projects or [])
     # Key used as the slash command choice value: `{root_label}/{name}`.
     # Bounded well under Discord's 100-char value limit and unique enough
@@ -189,8 +212,8 @@ def build_tree(
             return
         try:
             stopped = await registry.stop_task(task.task_id)
-        except TaskNotFound:
-            await interaction.followup.send("❌ Task not found", ephemeral=True)
+        except (BackendError, TaskNotFound, TaskSpawnError) as e:
+            await interaction.followup.send(f"❌ {e}", ephemeral=True)
             return
         if stopped:
             await interaction.followup.send(f"✅ Stopped `{task.task_id[:8]}`", ephemeral=True)
@@ -214,8 +237,8 @@ def build_tree(
             return
         try:
             await registry.kill_task(task.task_id)
-        except TaskNotFound:
-            await interaction.followup.send("❌ Task not found", ephemeral=True)
+        except (BackendError, TaskNotFound, TaskSpawnError) as e:
+            await interaction.followup.send(f"❌ {e}", ephemeral=True)
             return
         await interaction.followup.send(f"💥 Killed `{task.task_id[:8]}`", ephemeral=True)
 
@@ -233,7 +256,7 @@ def build_tree(
             return
         try:
             await registry.restart_task(task.task_id)
-        except (TaskNotFound, TaskRestartError) as e:
+        except (BackendError, TaskNotFound, TaskRestartError) as e:
             await interaction.followup.send(f"❌ {e}", ephemeral=True)
             return
         await interaction.followup.send(f"🔄 Restarted `{task.task_id[:8]}`", ephemeral=True)
@@ -278,12 +301,92 @@ def build_tree(
             return
         try:
             await registry.invoke_skill(task.task_id, name, args)
-        except (TaskNotFound, TaskSpawnError) as e:
+        except (BackendError, TaskNotFound, TaskSpawnError) as e:
             await interaction.followup.send(f"❌ {e}", ephemeral=True)
             return
         rendered = f"/{name}" + (f" {args}" if args else "")
         await interaction.followup.send(
             f"✅ Sent `{rendered}` to `{task.task_id[:8]}`", ephemeral=True
+        )
+
+    @tree.command(name="model", description="Change the task's active model")
+    @app_commands.describe(
+        model="Provider/model identifier advertised by the active backend",
+        effort="Optional reasoning effort to set with the model",
+    )
+    async def model_cmd(
+        interaction: discord.Interaction,
+        model: str,
+        effort: str | None = None,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        try:
+            task = _resolve_task(registry, interaction, None)
+            await registry.set_model(
+                task.task_id,
+                model.strip(),
+                effort=effort.strip() if effort else None,
+            )
+        except (
+            BackendError,
+            _NotInTaskThread,
+            TaskNotFound,
+            TaskSpawnError,
+        ) as e:
+            await interaction.followup.send(f"❌ {e}", ephemeral=True)
+            return
+        await interaction.followup.send(
+            f"✅ Model set to `{model.strip()}`"
+            + (f" (`{effort.strip()}`)" if effort else ""),
+            ephemeral=True,
+        )
+
+    @tree.command(name="facet", description="Change the Polytoken task facet")
+    @app_commands.describe(facet="Facet name advertised by Polytoken")
+    async def facet_cmd(
+        interaction: discord.Interaction,
+        facet: str,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        try:
+            task = _resolve_task(registry, interaction, None)
+            await registry.set_facet(task.task_id, facet.strip())
+        except (
+            BackendError,
+            _NotInTaskThread,
+            TaskNotFound,
+            TaskSpawnError,
+        ) as e:
+            await interaction.followup.send(f"❌ {e}", ephemeral=True)
+            return
+        await interaction.followup.send(
+            f"✅ Facet set to `{facet.strip()}`",
+            ephemeral=True,
+        )
+
+    @tree.command(name="effort", description="Change task reasoning effort")
+    @app_commands.describe(
+        level="Effort accepted by the active model/backend",
+    )
+    async def effort_cmd(
+        interaction: discord.Interaction,
+        level: str,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        try:
+            task = _resolve_task(registry, interaction, None)
+            await registry.set_effort(task.task_id, level.strip())
+        except (
+            BackendError,
+            _NotInTaskThread,
+            TaskNotFound,
+            TaskSpawnError,
+        ) as e:
+            await interaction.followup.send(f"❌ {e}", ephemeral=True)
+            return
+        await interaction.followup.send(
+            f"✅ Effort set to `{level.strip()}`",
+            ephemeral=True,
         )
 
     @tree.command(
@@ -343,6 +446,36 @@ def build_tree(
             task = _resolve_task(registry, interaction, thread)
         except _NotInTaskThread as e:
             await interaction.followup.send(f"❌ {e}", ephemeral=True)
+            return
+        if task.provider != "claude":
+            try:
+                provider_stats = await registry.get_provider_stats(
+                    task.task_id
+                )
+            except (BackendError, TaskNotFound, TaskSpawnError) as e:
+                await interaction.followup.send(
+                    f"❌ {e}",
+                    ephemeral=True,
+                )
+                return
+            lines = [
+                f"**Provider:** {provider_stats.get('provider') or 'unknown'}",
+                f"**Version:** "
+                f"{provider_stats.get('provider_version') or 'unknown'}",
+                f"**Model:** {provider_stats.get('model') or 'unknown'}",
+                f"**Facet:** {provider_stats.get('facet') or 'unknown'}",
+                f"**Effort:** {provider_stats.get('effort') or 'unknown'}",
+            ]
+            context_usage = provider_stats.get("context_usage")
+            if context_usage is not None:
+                lines.append(f"**Context:** `{context_usage}`")
+            lines.append(
+                "**Cost:** unavailable from provider (not estimated)"
+            )
+            await interaction.followup.send(
+                "\n".join(lines),
+                ephemeral=True,
+            )
             return
         if not task.current_transcript_path:
             await interaction.followup.send(

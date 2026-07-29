@@ -5,15 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
-import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from bridge.backends import BackendSession
+from bridge.backends import BackendError, BackendSession
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +20,7 @@ _SPAWN_PATTERN = re.compile(
 )
 
 
-class PolytokenSupervisorError(RuntimeError):
+class PolytokenSupervisorError(BackendError):
     """A Polytoken CLI process or registry contract failed."""
 
 
@@ -56,7 +54,6 @@ class PolytokenSessionRecord:
 
 
 Runner = Callable[[list[str], str | None], Awaitable[CommandResult]]
-Killer = Callable[[int, int], None]
 
 
 class ProcessHandle(Protocol):
@@ -101,7 +98,6 @@ class PolytokenSupervisor:
         binary: str = "polytoken",
         runner: Runner | None = None,
         launcher: Launcher | None = None,
-        killer: Killer | None = None,
         global_config_dir: str | None = None,
         discovery_timeout_seconds: float = 20.0,
         discovery_interval_seconds: float = 0.25,
@@ -109,7 +105,6 @@ class PolytokenSupervisor:
         self._binary = binary
         self._runner = runner or _default_runner
         self._launcher = launcher or _default_launcher
-        self._killer = killer or os.kill
         self._global_config_dir = (
             global_config_dir
             or str(Path.home() / ".config" / "polytoken")
@@ -233,23 +228,6 @@ class PolytokenSupervisor:
                     "in the structured registry; terminated launched process"
                 )
             await asyncio.sleep(self._discovery_interval)
-
-    async def kill(self, session_id: str) -> bool:
-        """Send SIGTERM to the exact currently registered daemon process."""
-
-        record = await self.find_session(session_id)
-        if record is None:
-            return False
-        try:
-            self._killer(record.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return False
-        except OSError as exc:
-            raise PolytokenSupervisorError(
-                f"cannot terminate session {session_id} pid {record.pid}: {exc}"
-            ) from exc
-        return True
-
 
 def parse_session_registry(payload: object) -> list[PolytokenSessionRecord]:
     """Validate `polytoken sessions --format json` at the process boundary."""

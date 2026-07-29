@@ -58,8 +58,8 @@ def test_sequence_gap_requires_reconciliation() -> None:
     translator = PolytokenEventTranslator()
     translator.translate(event(4, "heartbeat"))
     actions = translator.translate(event(7, "heartbeat"))
+    assert len(actions) == 1
     assert isinstance(actions[0], ReconcileRequired)
-    assert isinstance(actions[1], UnknownEvent)
 
 
 def test_tool_pair_is_correlated_and_normalized_for_gosling() -> None:
@@ -177,3 +177,10 @@ def test_unknown_future_tool_stays_raw_and_inspectable() -> None:
     assert normalized.tool_name == "future_tool"
     assert normalized.tool_input == {}
     assert normalized.raw_tool_input == ["new", "shape"]
+
+
+def test_heartbeat_is_known_and_ignored() -> None:
+    translator = PolytokenEventTranslator()
+    assert translator.translate(
+        event(1, "heartbeat", timestamp="2026-07-29T00:00:00Z")
+    ) == []

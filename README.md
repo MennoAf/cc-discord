@@ -1,6 +1,15 @@
 # claude-discord-bridge
 
-Localhost HTTP bridge between Claude Code sessions and Discord. Long turns ping your phone, permission prompts surface in a thread, Claude can `/ask-discord <question>` when it's blocked, and you can drive whole Claude sessions from Discord slash commands without ever attaching to the terminal.
+Localhost HTTP bridge between agent sessions and Discord. It can drive
+Polytoken daemons or Claude Code/zellij sessions while keeping Discord threads,
+approvals, pins, tone, and task history in one durable bridge.
+
+Select the runtime with `BRIDGE_BACKEND=polytoken` or
+`BRIDGE_BACKEND=claude`. Claude remains the default rollback backend.
+Polytoken compatibility is capability-driven: startup validates the installed
+CLI's advertised operations, authentication, and event schemas. Its version is
+shown for diagnostics only and is never pinned or used as a compatibility gate,
+so compatible auto-updates continue to work.
 
 ## What it does
 
@@ -25,6 +34,7 @@ A separate webhook URL at `~/.claude/discord-notify-webhook` is used as a fallba
 - Python 3.12 managed by [uv](https://github.com/astral-sh/uv) (the repo pins it via `.python-version`).
 - A Discord application with a bot, message-content intent enabled, invited to a guild you control, with permission to view + send messages + create public threads in one channel.
 - [Claude Code](https://docs.claude.com/claude-code) installed.
+- Polytoken installed when using `BRIDGE_BACKEND=polytoken`.
 - Gosling installed with `gosling-pretooluse`, `gosling-posttooluse`, and
   `gosling-veto` on the spawned session's `PATH` (the bridge's Discord-driven
   capture runs with autonomy forced off).
@@ -106,6 +116,8 @@ When the daemon's down, the Stop and Notification hooks fall back to this webhoo
 
 **Foreground (simplest):**
 ```bash
+export BRIDGE_ALLOWED_USER_IDS=<your-discord-user-id>
+export BRIDGE_BACKEND=polytoken  # or claude for rollback
 uv run claude-discord-bridge serve
 ```
 Wait for `Bot ready as <name>, watching #<channel>`. Use `tmux` or `nohup` if you want it to outlive the shell.
@@ -198,7 +210,7 @@ Spawning Claude Code sessions directly from Discord slash commands. Each task is
 
 | Command | What it does |
 |---|---|
-| `/start cwd:<path> [prompt:<text>]` | Spawn a new Claude session in `cwd`, opens a fresh thread, optionally writes the initial prompt after bind. |
+| `/start cwd:<path> [prompt:<text>]` | Spawn a new task using the selected backend, open a fresh thread, and optionally send the initial prompt. |
 | `/spawn project:<picker> [prompt:<text>]` | Same as `/start` but the `project` arg is an autocompleted picker over immediate subfolders of `BRIDGE_PROJECT_ROOTS` — no typing paths. |
 | `/list` | List active tasks with status, cwd leaf, age, and thread link. |
 | `/stop [thread:<#thread>]` | Graceful stop — writes `/exit` to the pane, archives the thread on session end. |
@@ -208,6 +220,10 @@ Spawning Claude Code sessions directly from Discord slash commands. Each task is
 | `/rename [name:<text>]` | Rename the thread; omit `name` to auto-generate via `claude -p` against the transcript. |
 | `/stats [thread:<#thread>]` | Token / cost / context-fill stats for the task, parsed from its transcript. |
 | `/tasks [thread:<#thread>]` | Show the session's `TaskCreate`/`TaskUpdate` mirror as an embed. |
+| `/model <model> [effort:<level>]` | Change the active model through the selected backend. |
+| `/facet <facet>` | Change a Polytoken task's facet. |
+| `/effort <level>` | Change reasoning effort through the selected backend. |
+| `/tone <mode>` | Change the thread's output density without changing backend behavior. |
 | `/pin [name:<text>] [project:<picker>]` | Create a Discord channel bound to a cwd. Inside a task thread, inherits that thread's cwd; outside, the `project:` autocomplete picks one from `BRIDGE_PROJECT_ROOTS`. Subsequent messages in the new channel auto-spawn a Claude session if none is live. Requires `Manage Channels` permission. |
 | `/unpin` | Remove the pin binding from the current channel (the channel itself is not deleted). Future messages won't auto-spawn. |
 
@@ -259,6 +275,8 @@ Commands without an explicit `thread:` argument operate on the task whose thread
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `BRIDGE_BACKEND` | `claude` | Task runtime: `polytoken` or rollback backend `claude`. |
+| `BRIDGE_ALLOWED_USER_IDS` | _(required)_ | Comma- or whitespace-separated Discord user IDs allowed to message, approve, react, or run commands. Startup fails closed when missing or malformed. |
 | `BRIDGE_URL` | `http://127.0.0.1:8787` | Where hooks POST events. Override only if you run the daemon on a non-default port. |
 | `BRIDGE_ZELLIJ_SESSION` | `meow` | zellij session name the bridge spawns task tabs into. |
 | `BRIDGE_NOTIFY_USER_ID` | _(unset)_ | Discord user id to `@`-mention on TUI-blocking prompts. |
@@ -283,6 +301,24 @@ uv run claude-discord-bridge doctor
 Runs setup checks for secrets, daemon health, settings hooks, skills, zellij,
 the bridge session, writable state directories, hook scripts, Claude on PATH,
 and all three Gosling commands (`pretooluse`, `posttooluse`, `veto`).
+
+For Polytoken, `serve` performs a stricter live contract probe before opening
+Discord. This runs `polytoken openapi`, `polytoken event-schema`, and the
+diagnostic version command; it does not launch a model turn or incur provider
+cost.
+
+### Polytoken and Gosling behavior
+
+Polytoken tool-call and tool-result events are normalized into Gosling's
+canonical observer shape with `harness=polytoken`. Known file, shell, and web
+tools share the existing risk categories; unknown future tools retain their raw
+name and input for audit. A tool event is never counted as human approval.
+Polytoken permission interrogatives go through the same Discord
+`ApprovalRouter` and durable `approval_log` used by Claude. Unsupported or
+ambiguous permission payloads are denied.
+
+Gosling autonomy remains off by default. The existing exact-correlation
+`gosling-veto` path and Claude capture hooks remain available unchanged.
 
 ## Architecture
 
