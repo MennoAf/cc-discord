@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 from pathlib import Path
 
 import pytest
@@ -11,13 +12,20 @@ from bridge.polytoken_client import (
     PolytokenAuthenticationError,
     PolytokenClient,
     PolytokenClientError,
+    PolytokenConnectionRefused,
 )
 
 
 def test_credential_load_and_repr_redact_token(tmp_path: Path) -> None:
     path = tmp_path / "credential.json"
     path.write_text(
-        json.dumps({"version": 1, "kind": "bearer", "token": "super-secret"})
+        json.dumps(
+            {
+                "version": 1,
+                "kind": "polytoken-daemon-credential",
+                "token": "super-secret",
+            }
+        )
     )
     credential = DaemonCredential.load(path)
     assert credential.token == "super-secret"
@@ -30,8 +38,10 @@ def test_credential_load_and_repr_redact_token(tmp_path: Path) -> None:
     [
         [],
         {},
-        {"version": 1, "kind": "bearer"},
-        {"version": True, "kind": "bearer", "token": "x"},
+        {"version": 1, "kind": "polytoken-daemon-credential"},
+        {"version": True, "kind": "polytoken-daemon-credential", "token": "x"},
+        {"version": 2, "kind": "polytoken-daemon-credential", "token": "x"},
+        {"version": 1, "kind": "bearer", "token": "x"},
     ],
 )
 def test_credential_malformed_fails_closed(
@@ -123,6 +133,24 @@ async def test_non_object_state_fails_contract() -> None:
                 await client.state()
         finally:
             await client.close()
+
+
+@pytest.mark.asyncio
+async def test_connection_refusal_has_a_recoverable_error_type() -> None:
+    reserved = socket.socket()
+    reserved.bind(("127.0.0.1", 0))
+    port = reserved.getsockname()[1]
+    reserved.close()
+
+    client = PolytokenClient(
+        port,
+        DaemonCredential("token", "bearer", 1),
+    )
+    try:
+        with pytest.raises(PolytokenConnectionRefused):
+            await client.prompt("hello")
+    finally:
+        await client.close()
 
 
 @pytest.mark.asyncio

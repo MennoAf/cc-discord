@@ -34,6 +34,11 @@ class FakeChannel:
 
 
 @dataclass
+class FakeReference:
+    message_id: int
+
+
+@dataclass
 class FakeAttachment:
     url: str
 
@@ -44,6 +49,7 @@ class FakeMsg:
     channel: FakeChannel
     content: str = ""
     attachments: list[FakeAttachment] = field(default_factory=list)
+    reference: FakeReference | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -54,6 +60,7 @@ class FakeBot:
         self._channel_id = channel_id
         self._is_ready = is_ready
         self._post_calls: list[dict] = []
+        self._next_message_id = 1001
         self._create_thread_calls: list[dict] = []
         self._next_thread_id = 2000
         self._thread_alive_map: dict[int, bool] = {}
@@ -82,8 +89,9 @@ class FakeBot:
         )
         if not self.is_ready:
             raise BotNotReady("bot not connected to Discord")
-        # Return a fake ID (first chunk always gets ID 1001)
-        return [1001]
+        message_id = self._next_message_id
+        self._next_message_id += 1
+        return [message_id]
 
     async def create_thread(self, name: str) -> int:
         """Fake create_thread: record the call and return a fake thread ID."""

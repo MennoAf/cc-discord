@@ -12,7 +12,7 @@ from pathlib import Path
 import discord
 from discord import app_commands
 
-from bridge import skills, usage
+from bridge import selection, skills, usage
 from bridge.backends import BackendError
 from bridge.bot import Bot, BotMissingPermission
 from bridge.projects import Project
@@ -27,6 +27,8 @@ from bridge.tasks import (
 from bridge.verbosity import VALID_MODES as _VALID_VERBOSITY_MODES
 
 logger = logging.getLogger(__name__)
+
+_AUTOCOMPLETE_TIMEOUT = 2.0
 
 
 class _NotInTaskThread(Exception):
@@ -309,11 +311,65 @@ def build_tree(
             f"✅ Sent `{rendered}` to `{task.task_id[:8]}`", ephemeral=True
         )
 
+    async def _selection_autocomplete(
+        interaction: discord.Interaction, current: str, kind: str
+    ) -> list[app_commands.Choice[str]]:
+        task = registry.get_by_thread_id(interaction.channel_id or 0)
+        if task is None:
+            return []
+        try:
+            async with asyncio.timeout(_AUTOCOMPLETE_TIMEOUT):
+                if task.provider != "polytoken":
+                    return []
+                if kind == "facet":
+                    names = await selection.list_facets(task.cwd)
+                else:
+                    stats = await registry.get_provider_stats(task.task_id)
+                    models = selection.model_options_from_state(stats.get("available_models"))
+                    if kind == "model":
+                        names = [option.name for option in models]
+                    else:
+                        model = stats.get("model")
+                        if kind == "model_effort":
+                            model = getattr(interaction.namespace, "model", None)
+                        names = next((list(option.efforts) for option in models if option.name == model), [])
+        except (TimeoutError, OSError, BackendError, selection.SelectionError, TaskNotFound, TaskSpawnError) as exc:
+            logger.warning("%s autocomplete unavailable for task %s: %s", kind, task.task_id[:8], exc)
+            return []
+        cur = current.casefold()
+        # Never truncate a value: it must remain the exact Polytoken identifier.
+        return [
+            app_commands.Choice(name=name, value=name)
+            for name in dict.fromkeys(names)
+            if 0 < len(name) <= 100 and cur in name.casefold()
+        ][:25]
+
+    async def _model_autocomplete(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await _selection_autocomplete(interaction, current, "model")
+
+    async def _effort_autocomplete(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await _selection_autocomplete(interaction, current, "effort")
+
+    async def _model_effort_autocomplete(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await _selection_autocomplete(interaction, current, "model_effort")
+
+    async def _facet_autocomplete(
+        interaction: discord.Interaction, current: str
+    ) -> list[app_commands.Choice[str]]:
+        return await _selection_autocomplete(interaction, current, "facet")
+
     @tree.command(name="model", description="Change the task's active model")
     @app_commands.describe(
-        model="Provider/model identifier advertised by the active backend",
-        effort="Optional reasoning effort to set with the model",
+        model="Autocomplete shows models available in this Polytoken session",
+        effort="Autocomplete shows efforts supported by the selected model",
     )
+    @app_commands.autocomplete(model=_model_autocomplete, effort=_model_effort_autocomplete)
     async def model_cmd(
         interaction: discord.Interaction,
         model: str,
@@ -342,7 +398,8 @@ def build_tree(
         )
 
     @tree.command(name="facet", description="Change the Polytoken task facet")
-    @app_commands.describe(facet="Facet name advertised by Polytoken")
+    @app_commands.describe(facet="Autocomplete shows shipped, global, and project facets")
+    @app_commands.autocomplete(facet=_facet_autocomplete)
     async def facet_cmd(
         interaction: discord.Interaction,
         facet: str,
@@ -366,8 +423,9 @@ def build_tree(
 
     @tree.command(name="effort", description="Change task reasoning effort")
     @app_commands.describe(
-        level="Effort accepted by the active model/backend",
+        level="Autocomplete shows efforts supported by the active model",
     )
+    @app_commands.autocomplete(level=_effort_autocomplete)
     async def effort_cmd(
         interaction: discord.Interaction,
         level: str,

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import pytest
+
 from bridge.backends import BackendEvent
 from bridge.gosling_polytoken import normalize_tool_event
 from bridge.polytoken_events import (
     AskUserQuestions,
     AssistantText,
     PermissionRequested,
+    PlanHandoffRequested,
     PolytokenEventTranslator,
     ReconcileRequired,
     ToolCompleted,
@@ -118,6 +121,78 @@ def test_permission_interrogative_preserves_raw_context() -> None:
     assert action.raw_event["permission_candidate_rule"] == {
         "candidate_rule_raw": "shell_exec:*"
     }
+
+
+def test_plan_handoff_translation_preserves_structured_context() -> None:
+    translator = PolytokenEventTranslator()
+    raw = event(
+        1,
+        "interrogative",
+        prompt_id="p-plan",
+        interrogative_id="i-plan",
+        question="Review this plan",
+        interrogative_type="plan_handoff",
+        plan_handoff={
+            "plan_path": "/tmp/plan.md",
+            "display_path": "~/plan.md",
+            "plan_text": "# Plan\\n\\n1. Build it",
+            "target_facet": "execute",
+            "title": "Bridge repair",
+            "action_labels": {
+                "implement_new_context": "Implement in a new context",
+                "implement_current_context": "Implement here",
+                "cancel": "Cancel",
+                "refuse": "Refuse with feedback",
+            },
+        },
+    )
+    action = translator.translate(raw)[0]
+    assert isinstance(action, PlanHandoffRequested)
+    assert action.plan_path == "/tmp/plan.md"
+    assert action.display_path == "~/plan.md"
+    assert action.plan_text == "# Plan\\n\\n1. Build it"
+    assert action.action_labels["cancel"] == "Cancel"
+    assert action.raw_event["plan_handoff"]["title"] == "Bridge repair"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("plan_path", None),
+        ("display_path", 4),
+        ("plan_text", None),
+        ("target_facet", []),
+        ("title", None),
+        ("action_labels", None),
+    ],
+)
+def test_malformed_plan_handoff_fails_to_raw_unknown(field: str, value: object) -> None:
+    translator = PolytokenEventTranslator()
+    payload = {
+        "plan_path": "/tmp/plan.md",
+        "display_path": "~/plan.md",
+        "plan_text": "plan",
+        "target_facet": "execute",
+        "title": "title",
+        "action_labels": {
+            "implement_new_context": "new",
+            "implement_current_context": "current",
+            "cancel": "cancel",
+        },
+    }
+    payload[field] = value
+    action = translator.translate(
+        event(
+            1,
+            "interrogative",
+            prompt_id="p-plan",
+            interrogative_id="i-plan",
+            question="Review",
+            interrogative_type="plan_handoff",
+            plan_handoff=payload,
+        )
+    )[0]
+    assert isinstance(action, UnknownEvent)
 
 
 def test_malformed_permission_fails_to_raw_unknown() -> None:

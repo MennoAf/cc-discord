@@ -640,6 +640,168 @@ async def test_request_tui_answer_cancelled(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "emoji,expected",
+    [
+        ("1️⃣", "implement_new_context"),
+        ("2️⃣", "implement_current_context"),
+        ("3️⃣", "cancel"),
+    ],
+)
+async def test_native_plan_handoff_reaction_matrix_and_prompt_isolated(
+    tmp_path, emoji, expected
+):
+    from bridge.approvals import ApprovalRouter
+
+    conn = await state.open_db(tmp_path / "plan.db")
+    bot = FakeBot()
+    router = ApprovalRouter(bot, conn, tui_timeout=10.0)
+
+    async def answer():
+        return await router.request_plan_handoff(
+            interrogative_id="i-plan",
+            task_id="poly-task",
+            thread_id=2400,
+            title="Bridge plan",
+            display_path="~/plan.md",
+            target_facet="execute",
+            plan_text="# Plan",
+            action_labels={
+                "implement_new_context": "Implement new",
+                "implement_current_context": "Implement current",
+                "cancel": "Cancel",
+            },
+        )
+
+    pending = asyncio.create_task(answer())
+    await asyncio.sleep(0.05)
+    assert len(bot.get_post_calls()) == 1
+    assert "Bridge plan" in bot.get_post_calls()[0]["content"]
+    assert "Implement new" in bot.get_post_calls()[0]["content"]
+    assert "Implement current" in bot.get_post_calls()[0]["content"]
+    assert "Cancel" in bot.get_post_calls()[0]["content"]
+    assert router._tui_pending == {}
+    msg_id = next(iter(router._plan_by_message_id))
+    assert await router.resolve_plan_by_reaction(msg_id, emoji, False)
+    assert await pending == (expected, "reaction")
+    assert router._plan_pending == {}
+    assert router._plan_by_message_id == {}
+    assert router._plan_by_thread_id == {}
+    assert router._tui_pending == {}
+    await state.close_db(conn)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "emoji,expected",
+    [
+        ("1️⃣", "implement_new_context"),
+        ("2️⃣", "implement_current_context"),
+        ("3️⃣", "cancel"),
+    ],
+)
+async def test_native_plan_typed_emoji_alias_matrix(tmp_path, emoji, expected):
+    from bridge.approvals import ApprovalRouter
+
+    conn = await state.open_db(tmp_path / f"plan-{expected}.db")
+    router = ApprovalRouter(FakeBot(), conn, tui_timeout=10.0)
+    pending = asyncio.create_task(
+        router.request_plan_handoff(
+            interrogative_id=f"i-{expected}",
+            task_id="poly-task",
+            thread_id=2402,
+            title="Typed plan",
+            display_path="plan.md",
+            target_facet="execute",
+            plan_text="plan",
+            action_labels={
+                "implement_new_context": "new",
+                "implement_current_context": "current",
+                "cancel": "cancel",
+            },
+        )
+    )
+    await asyncio.sleep(0.05)
+    msg_id = next(iter(router._plan_by_message_id))
+    assert await router.resolve_plan_by_text(2402, f"  {emoji}  ", False, msg_id)
+    assert await pending == (expected, "reaction")
+    assert router._plan_pending == {}
+    assert router._plan_by_message_id == {}
+    assert router._plan_by_thread_id == {}
+    await state.close_db(conn)
+
+
+@pytest.mark.asyncio
+async def test_native_plan_text_refusal_and_reply_guards(tmp_path):
+    from bridge.approvals import ApprovalRouter
+
+    conn = await state.open_db(tmp_path / "plan-guards.db")
+    router = ApprovalRouter(FakeBot(), conn, tui_timeout=10.0)
+    pending = asyncio.create_task(
+        router.request_plan_handoff(
+            interrogative_id="i-guards",
+            task_id="poly-task",
+            thread_id=2403,
+            title="Guard plan",
+            display_path="plan.md",
+            target_facet="execute",
+            plan_text="plan",
+            action_labels={
+                "implement_new_context": "new",
+                "implement_current_context": "current",
+                "cancel": "cancel",
+            },
+        )
+    )
+    await asyncio.sleep(0.05)
+    msg_id = next(iter(router._plan_by_message_id))
+    assert not await router.resolve_plan_by_text(2403, "   ", False, msg_id)
+    assert not await router.resolve_plan_by_text(2403, "1️⃣", True, msg_id)
+    assert not await router.resolve_plan_by_text(9999, "1️⃣", False, msg_id)
+    assert not await router.resolve_plan_by_text(2403, "1️⃣", False, msg_id + 1)
+    assert router._plan_pending
+    assert router._plan_by_message_id
+    assert router._plan_by_thread_id
+
+    assert await router.resolve_plan_by_text(2403, "  please revise  ", False, msg_id)
+    assert await pending == ({"refuse": {"feedback": "please revise"}}, "reply")
+    assert router._plan_pending == {}
+    assert router._plan_by_message_id == {}
+    assert router._plan_by_thread_id == {}
+    await state.close_db(conn)
+
+
+@pytest.mark.asyncio
+async def test_native_plan_reply_uses_message_target_and_refusal_feedback(tmp_path):
+    from bridge.approvals import ApprovalRouter
+
+    conn = await state.open_db(tmp_path / "plan-reply.db")
+    bot = FakeBot()
+    router = ApprovalRouter(bot, conn, tui_timeout=10.0)
+    pending = asyncio.create_task(
+        router.request_plan_handoff(
+            interrogative_id="i-reply",
+            task_id="poly-task",
+            thread_id=2401,
+            title="Reply plan",
+            display_path="plan.md",
+            target_facet="execute",
+            plan_text="plan",
+            action_labels={
+                "implement_new_context": "new",
+                "implement_current_context": "current",
+                "cancel": "cancel",
+            },
+        )
+    )
+    await asyncio.sleep(0.05)
+    msg_id = next(iter(router._plan_by_message_id))
+    assert await router.resolve_plan_by_text(2401, "please revise", False, msg_id)
+    assert await pending == ({"refuse": {"feedback": "please revise"}}, "reply")
+    await state.close_db(conn)
+
+
+@pytest.mark.asyncio
 async def test_cancel_thread_tui(tmp_path):
     """cancel_thread_tui cancels all pending TUI prompts in a thread."""
     from bridge.approvals import ApprovalRouter

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import stat
 from collections import deque
 from pathlib import Path
 
@@ -118,7 +120,9 @@ async def test_resume_launches_headless_daemon_and_rediscovers(
     tmp_path: Path,
 ) -> None:
     credential = tmp_path / "credential.json"
-    credential.write_text("{}")
+    credential.write_text(
+        '{"version":1,"kind":"polytoken-daemon-credential","token":"x"}'
+    )
     results = deque(
         [
             CommandResult(0, "[]", ""),
@@ -139,6 +143,8 @@ async def test_resume_launches_headless_daemon_and_rediscovers(
         return results.popleft()
 
     class Process:
+        returncode: int | None = None
+
         def terminate(self) -> None:
             raise AssertionError("successful resume must not terminate")
 
@@ -178,3 +184,150 @@ async def test_resume_launches_headless_daemon_and_rediscovers(
             "/config",
         ]
     ]
+
+
+@pytest.mark.asyncio
+async def test_resume_force_waits_for_stale_registry_row_to_change(
+    tmp_path: Path,
+) -> None:
+    credential = tmp_path / "credential.json"
+    credential.write_text(
+        '{"version":1,"kind":"polytoken-daemon-credential","token":"x"}'
+    )
+    old_row = session_row(port=4123, pid=91)
+    new_row = session_row(port=5133, pid=92)
+    results = deque(
+        [
+            CommandResult(0, json.dumps([old_row]), ""),
+            CommandResult(0, json.dumps([old_row]), ""),
+            CommandResult(0, json.dumps([new_row]), ""),
+        ]
+    )
+    launched: list[list[str]] = []
+
+    async def runner(_argv: list[str], _cwd: str | None) -> CommandResult:
+        return results.popleft()
+
+    class Process:
+        returncode: int | None = None
+
+        def terminate(self) -> None:
+            raise AssertionError("successful forced resume must not terminate")
+
+        async def wait(self) -> int:
+            return 0
+
+    async def launcher(argv: list[str]) -> Process:
+        launched.append(argv)
+        return Process()
+
+    supervisor = PolytokenSupervisor(
+        runner=runner,
+        launcher=launcher,
+        discovery_interval_seconds=0,
+        global_config_dir="/config",
+    )
+    record = await supervisor.resume(
+        BackendSession(
+            provider="polytoken",
+            session_id="s-1",
+            cwd=str(tmp_path),
+            credential_file=str(credential),
+        ),
+        force=True,
+    )
+
+    assert record.port == 5133
+    assert launched
+
+
+@pytest.mark.asyncio
+async def test_resume_creates_private_credential_when_missing(
+    tmp_path: Path,
+) -> None:
+    credential = tmp_path / "credential.json"
+    record = session_row(
+        project_path=str(tmp_path),
+        credential_file_path=str(credential),
+    )
+    results = deque(
+        [
+            CommandResult(0, "[]", ""),
+            CommandResult(0, json.dumps([record]), ""),
+        ]
+    )
+
+    async def runner(_argv: list[str], _cwd: str | None) -> CommandResult:
+        return results.popleft()
+
+    class Process:
+        returncode: int | None = None
+
+        def terminate(self) -> None:
+            raise AssertionError("successful resume must not terminate")
+
+        async def wait(self) -> int:
+            return 0
+
+    async def launcher(_argv: list[str]) -> Process:
+        return Process()
+
+    supervisor = PolytokenSupervisor(
+        runner=runner,
+        launcher=launcher,
+        global_config_dir="/config",
+    )
+    await supervisor.resume(
+        BackendSession(
+            provider="polytoken",
+            session_id="s-1",
+            cwd=str(tmp_path),
+            credential_file=str(credential),
+        )
+    )
+
+    payload = json.loads(credential.read_text())
+    assert payload["kind"] == "polytoken-daemon-credential"
+    assert payload["version"] == 1
+    assert len(payload["token"]) == 43
+    assert stat.S_IMODE(credential.stat().st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+async def test_resume_reports_child_exit_without_terminate_race(
+    tmp_path: Path,
+) -> None:
+    credential = tmp_path / "credential.json"
+    credential.write_text(
+        '{"version":1,"kind":"polytoken-daemon-credential","token":"x"}'
+    )
+
+    async def runner(_argv: list[str], _cwd: str | None) -> CommandResult:
+        return CommandResult(0, "[]", "")
+
+    class Process:
+        returncode = 1
+
+        def terminate(self) -> None:
+            raise AssertionError("an exited process must not be terminated")
+
+        async def wait(self) -> int:
+            return 1
+
+    async def launcher(_argv: list[str]) -> Process:
+        return Process()
+
+    supervisor = PolytokenSupervisor(
+        runner=runner,
+        launcher=launcher,
+        global_config_dir="/config",
+    )
+    with pytest.raises(PolytokenSupervisorError, match="exited with code 1"):
+        await supervisor.resume(
+            BackendSession(
+                provider="polytoken",
+                session_id="s-1",
+                cwd=str(tmp_path),
+                credential_file=str(credential),
+            )
+        )

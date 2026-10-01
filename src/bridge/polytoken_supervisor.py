@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
+import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +20,7 @@ logger = logging.getLogger(__name__)
 _SPAWN_PATTERN = re.compile(
     r"\bsession_id=(?P<session_id>\S+)\s+port=(?P<port>\d+)\b"
 )
+_CREDENTIAL_KIND = "polytoken-daemon-credential"
 
 
 class PolytokenSupervisorError(BackendError):
@@ -57,6 +60,9 @@ Runner = Callable[[list[str], str | None], Awaitable[CommandResult]]
 
 
 class ProcessHandle(Protocol):
+    @property
+    def returncode(self) -> int | None: ...
+
     def terminate(self) -> None: ...
 
     async def wait(self) -> int: ...
@@ -180,21 +186,21 @@ class PolytokenSupervisor:
     async def resume(
         self,
         session: BackendSession,
+        *,
+        force: bool = False,
     ) -> PolytokenSessionRecord:
         """Resume a stopped daemon without attaching a TUI."""
 
         live = await self.find_session(session.session_id)
-        if live is not None:
+        if live is not None and not force:
             return live
         if not session.credential_file:
             raise PolytokenSupervisorError(
                 f"session {session.session_id} has no credential file"
             )
-        if not Path(session.credential_file).is_file():
-            raise PolytokenSupervisorError(
-                f"session credential file is missing: "
-                f"{session.credential_file}"
-            )
+        credential_path = Path(session.credential_file)
+        if not credential_path.is_file():
+            _create_daemon_credential(credential_path)
         if not Path(session.cwd).is_dir():
             raise PolytokenSupervisorError(
                 f"session cwd is missing: {session.cwd}"
@@ -218,16 +224,66 @@ class PolytokenSupervisor:
         deadline = asyncio.get_running_loop().time() + self._discovery_timeout
         while True:
             record = await self.find_session(session.session_id)
-            if record is not None:
+            if record is not None and (live is None or record != live):
                 return record
+            if process.returncode is not None:
+                returncode = await process.wait()
+                raise PolytokenSupervisorError(
+                    f"resumed session {session.session_id} process exited "
+                    f"with code {returncode} before appearing in the registry"
+                )
             if asyncio.get_running_loop().time() >= deadline:
-                process.terminate()
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    returncode = await process.wait()
+                    raise PolytokenSupervisorError(
+                        f"resumed session {session.session_id} process exited "
+                        f"with code {returncode} before appearing in the registry"
+                    ) from None
                 await process.wait()
                 raise PolytokenSupervisorError(
                     f"resumed session {session.session_id} did not appear "
                     "in the structured registry; terminated launched process"
                 )
             await asyncio.sleep(self._discovery_interval)
+
+
+def _create_daemon_credential(path: Path) -> None:
+    """Create a private credential when Polytoken's saved file is missing."""
+
+    payload = {
+        "version": 1,
+        "kind": _CREDENTIAL_KIND,
+        "token": secrets.token_urlsafe(32),
+    }
+    try:
+        descriptor = os.open(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+    except FileExistsError:
+        return
+    except OSError as exc:
+        raise PolytokenSupervisorError(
+            f"cannot create session credential file {path}: {exc.strerror}"
+        ) from exc
+
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as credential_file:
+            json.dump(payload, credential_file)
+            credential_file.write("\n")
+            credential_file.flush()
+            os.fsync(credential_file.fileno())
+    except OSError as exc:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("failed to remove incomplete Polytoken credential")
+        raise PolytokenSupervisorError(
+            f"cannot write session credential file {path}: {exc.strerror}"
+        ) from exc
 
 def parse_session_registry(payload: object) -> list[PolytokenSessionRecord]:
     """Validate `polytoken sessions --format json` at the process boundary."""

@@ -15,6 +15,7 @@ import aiohttp
 from bridge.backends import BackendError, BackendEvent
 
 logger = logging.getLogger(__name__)
+_DAEMON_CREDENTIAL_KIND = "polytoken-daemon-credential"
 
 
 class PolytokenClientError(BackendError):
@@ -32,6 +33,10 @@ class PolytokenClientError(BackendError):
         self.status = status
         self.code = code
         self.details = details
+
+
+class PolytokenConnectionRefused(PolytokenClientError):
+    """The target Polytoken daemon is not accepting loopback connections."""
 
 
 class PolytokenAuthenticationError(PolytokenClientError):
@@ -83,11 +88,15 @@ class DaemonCredential:
             raise PolytokenAuthenticationError(
                 f"daemon credential has no non-empty token: {credential_path}"
             )
-        if not isinstance(kind, str) or not kind:
+        if kind != _DAEMON_CREDENTIAL_KIND:
             raise PolytokenAuthenticationError(
-                f"daemon credential has no kind: {credential_path}"
+                f"daemon credential has invalid kind: {credential_path}"
             )
-        if not isinstance(version, int) or isinstance(version, bool):
+        if (
+            not isinstance(version, int)
+            or isinstance(version, bool)
+            or version != 1
+        ):
             raise PolytokenAuthenticationError(
                 f"daemon credential has invalid version: {credential_path}"
             )
@@ -183,6 +192,11 @@ class PolytokenClient:
                 return parsed
         except PolytokenClientError:
             raise
+        except aiohttp.ClientConnectorError as exc:
+            message = f"{method} {path} transport failure: {exc!r}"
+            if isinstance(exc.os_error, ConnectionRefusedError):
+                raise PolytokenConnectionRefused(message) from exc
+            raise PolytokenClientError(message) from exc
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise PolytokenClientError(
                 f"{method} {path} transport failure: {exc!r}"
@@ -273,7 +287,7 @@ class PolytokenClient:
     async def health(self) -> bool:
         try:
             await self._request("GET", "/health")
-        except PolytokenClientError:
+        except PolytokenConnectionRefused:
             return False
         return True
 
@@ -373,6 +387,11 @@ class PolytokenClient:
                         yield event
         except PolytokenClientError:
             raise
+        except aiohttp.ClientConnectorError as exc:
+            message = f"GET /events transport failure: {exc!r}"
+            if isinstance(exc.os_error, ConnectionRefusedError):
+                raise PolytokenConnectionRefused(message) from exc
+            raise PolytokenClientError(message) from exc
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise PolytokenClientError(
                 f"GET /events transport failure: {exc!r}"

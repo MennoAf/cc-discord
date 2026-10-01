@@ -35,6 +35,7 @@ from bridge.polytoken_events import (
     InterrogativeRequested,
     ModelFailed,
     PermissionRequested,
+    PlanHandoffRequested,
     PolytokenEventTranslator,
     ReconcileRequired,
     StateRefreshRequired,
@@ -778,6 +779,8 @@ class TaskRegistry:
         # single Discord message in place instead of posting per-tool lines.
         self._rolling_indicators: dict[str, _RollingToolIndicator] = {}
         self._tui_handler_tasks: dict[str, asyncio.Task] = {}
+        self._native_plan_handler_tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self._native_plan_completed: dict[tuple[str, str], float] = {}
         self._backend_event_tasks: dict[str, asyncio.Task] = {}
         self._backend_translators: dict[str, PolytokenEventTranslator] = {}
         # Per-task locks serializing _stream_assistant_progress so a Stop
@@ -933,13 +936,15 @@ class TaskRegistry:
             )
             return
         try:
-            await self._backend.state(self._backend_session(task))
+            backend_state = await self._backend.state(self._backend_session(task))
         except BackendError as exc:
             logger.warning(
-                "Polytoken task %s is not reachable during recovery: %s",
+                "Polytoken task %s is not reachable during recovery; "
+                "no remote native-plan response was confirmed: %s",
                 task.task_id[:8],
                 exc,
             )
+            await self._cancel_native_interactions(task.task_id)
             task.status = "crashed"
             task.last_activity = int(time.time())
             await self._index(task)
@@ -956,6 +961,33 @@ class TaskRegistry:
                 "archive": True,
             })
             return
+        pending_interrogatives = backend_state.get("pending_interrogatives")
+        if isinstance(pending_interrogatives, list):
+            logger.info(
+                "Polytoken startup reconciliation task=%s pending_interrogatives=%d; "
+                "native plans will fail closed before event consumers start",
+                task.task_id[:8], len(pending_interrogatives),
+            )
+            translator = self._backend_translators.setdefault(
+                task.task_id, PolytokenEventTranslator()
+            )
+            for raw_event in pending_interrogatives:
+                if not isinstance(raw_event, dict):
+                    continue
+                event_type = raw_event.get("type")
+                if event_type != "interrogative":
+                    continue
+                for pending_action in translator.translate(
+                    BackendEvent(
+                        sequence=None,
+                        session_id=task.current_claude_session_id,
+                        event_type=event_type,
+                        payload=raw_event,
+                    )
+                ):
+                    if isinstance(pending_action, PlanHandoffRequested):
+                        await self._handle_backend_action(task, pending_action)
+            await self._cancel_native_interactions(task.task_id)
         task.status = "running"
         await self._index(task)
         await self._persist(task)
@@ -1072,10 +1104,25 @@ class TaskRegistry:
         )
         self._backend_event_tasks[task.task_id] = consumer
 
+    async def _cancel_native_interactions(self, task_id: str) -> None:
+        """Resolve native plan futures before stopping the event consumer/backend."""
+        if self._approval_router is not None:
+            await self._approval_router.cancel_native_interactions(task_id)
+        handlers = [
+            handler
+            for (owner_task_id, _interrogative_id), handler in self._native_plan_handler_tasks.items()
+            if owner_task_id == task_id
+        ]
+        if handlers:
+            await asyncio.gather(*handlers, return_exceptions=True)
+
     async def _cancel_backend_events(self, task_id: str) -> None:
+        await self._cancel_native_interactions(task_id)
         consumer = self._backend_event_tasks.pop(task_id, None)
         self._backend_translators.pop(task_id, None)
         if consumer is None or consumer.done():
+            return
+        if consumer is asyncio.current_task():
             return
         consumer.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -1158,6 +1205,26 @@ class TaskRegistry:
             await self._handle_backend_tool_result(task, action)
         elif isinstance(action, PermissionRequested):
             await self._handle_backend_permission(task, action)
+        elif isinstance(action, PlanHandoffRequested):
+            key = (task.task_id, action.interrogative_id)
+            now = time.time()
+            self._native_plan_completed = {
+                item_key: completed_at
+                for item_key, completed_at in self._native_plan_completed.items()
+                if now - completed_at < 900
+            }
+            if key in self._native_plan_completed:
+                return
+            existing = self._native_plan_handler_tasks.get(key)
+            if existing is None or existing.done():
+                handler = asyncio.create_task(
+                    self._handle_backend_plan_handoff(task, action),
+                    name=f"native-plan-{task.task_id[:8]}-{action.interrogative_id[:8]}",
+                )
+                self._native_plan_handler_tasks[key] = handler
+                handler.add_done_callback(
+                    lambda _done, key=key: self._native_plan_handler_tasks.pop(key, None)
+                )
         elif isinstance(action, AskUserQuestions):
             await self._handle_backend_questions(task, action)
         elif isinstance(action, InterrogativeRequested):
@@ -1183,8 +1250,9 @@ class TaskRegistry:
             await self._stop_typing(task.task_id)
         elif isinstance(action, UnknownEvent):
             logger.info(
-                "unhandled Polytoken event type=%s keys=%s",
+                "unhandled Polytoken event type=%s interrogative_type=%s keys=%s",
                 action.event_type,
+                action.raw_event.get("interrogative_type"),
                 sorted(action.raw_event),
             )
 
@@ -1253,6 +1321,68 @@ class TaskRegistry:
             action.interrogative_id,
             {"kind": "permission_answer", "granted": granted},
         )
+
+    async def _handle_backend_plan_handoff(
+        self,
+        task: Task,
+        action: PlanHandoffRequested,
+    ) -> None:
+        """Render and answer native Polytoken plan review, never via Zellij.
+
+        The handler is launched as a separately owned task by
+        ``_handle_backend_action`` so the backend event consumer remains
+        responsive to cancellation and reconciliation events.
+        """
+        if self._backend is None:
+            return
+        response: dict[str, object] = {
+            "kind": "plan_handoff_answer",
+            "decision": "cancel",
+        }
+        if self._approval_router is None:
+            logger.warning(
+                "native plan handoff cancelled: approval router unavailable task=%s interrogative=%s",
+                task.task_id[:8], action.interrogative_id[:8],
+            )
+        else:
+            decision, source = await self._approval_router.request_plan_handoff(
+                interrogative_id=action.interrogative_id,
+                task_id=task.task_id,
+                thread_id=task.thread_id,
+                title=action.title,
+                display_path=action.display_path,
+                target_facet=action.target_facet,
+                plan_text=action.plan_text,
+                action_labels=action.action_labels,
+            )
+            if (
+                source == "reply"
+                and isinstance(decision, dict)
+                and set(decision) == {"refuse"}
+                and isinstance(decision.get("refuse"), dict)
+                and set(decision["refuse"]) == {"feedback"}
+                and isinstance(decision["refuse"].get("feedback"), str)
+            ):
+                response["decision"] = {
+                    "refuse": {"feedback": decision["refuse"]["feedback"][:2000]}
+                }
+            elif source == "reaction" and decision in {
+                "implement_new_context",
+                "implement_current_context",
+                "cancel",
+            }:
+                response["decision"] = decision
+        try:
+            await self._backend.respond_interrogative(
+                self._backend_session(task), action.interrogative_id, response
+            )
+        except Exception:
+            logger.exception(
+                "native plan response failed task=%s interrogative=%s",
+                task.task_id[:8], action.interrogative_id[:8],
+            )
+        finally:
+            self._native_plan_completed[(task.task_id, action.interrogative_id)] = time.time()
 
     async def _handle_backend_questions(
         self,
@@ -4078,6 +4208,7 @@ class TaskRegistry:
             "provider": task.provider,
             "provider_version": self._backend.capabilities.version,
             "model": state.get("active_model"),
+            "available_models": state.get("available_models"),
             "facet": state.get("active_facet"),
             "effort": state.get("active_reasoning_effort"),
             "context_usage": state.get("context_usage"),
@@ -4105,6 +4236,8 @@ class TaskRegistry:
                 raise TaskSpawnError(
                     f"task {task.task_id[:8]} backend is unavailable"
                 )
+            await self._cancel_native_interactions(task.task_id)
+            await self._cancel_backend_events(task.task_id)
             stopped = await self._backend.stop(
                 self._backend_session(task)
             )
@@ -4161,6 +4294,8 @@ class TaskRegistry:
                 raise TaskSpawnError(
                     f"task {task.task_id[:8]} backend is unavailable"
                 )
+            await self._cancel_native_interactions(task.task_id)
+            await self._cancel_backend_events(task.task_id)
             await self._backend.kill(self._backend_session(task))
             task.status = "crashed"
             task.last_activity = int(time.time())

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import TypeVar
 from urllib.parse import urlparse
 
 from bridge.backends import (
@@ -15,6 +17,7 @@ from bridge.backends import (
 from bridge.polytoken_client import (
     DaemonCredential,
     PolytokenClient,
+    PolytokenConnectionRefused,
     PolytokenClientError,
 )
 from bridge.polytoken_contract import (
@@ -31,6 +34,9 @@ class PolytokenBackendError(BackendError):
     """The Polytoken backend could not fulfill a task operation."""
 
 
+_ResultT = TypeVar("_ResultT")
+
+
 class PolytokenBackend(TaskBackend):
     """Provider adapter built from runtime-discovered capabilities."""
 
@@ -43,6 +49,7 @@ class PolytokenBackend(TaskBackend):
         self._contract = contract
         self._supervisor = supervisor or PolytokenSupervisor()
         self._clients: dict[str, PolytokenClient] = {}
+        self._recovery_lock = asyncio.Lock()
 
     @classmethod
     async def create(
@@ -70,12 +77,34 @@ class PolytokenBackend(TaskBackend):
 
     async def resume(self, session: BackendSession) -> BackendSession:
         self._require_provider(session)
-        record = await self._supervisor.resume(session)
-        await self._drop_client(session.session_id)
-        return record.as_backend_session()
+        async with self._recovery_lock:
+            record = await self._supervisor.find_session(session.session_id)
+            if record is not None:
+                probe = PolytokenClient(
+                    record.port,
+                    DaemonCredential.load(record.credential_file_path),
+                )
+                keep_probe = False
+                try:
+                    if await probe.health():
+                        await self._drop_client(session.session_id)
+                        self._clients[session.session_id] = probe
+                        keep_probe = True
+                        return record.as_backend_session()
+                finally:
+                    if not keep_probe:
+                        await probe.close()
+                record = await self._supervisor.resume(session, force=True)
+            else:
+                record = await self._supervisor.resume(session)
+            await self._drop_client(session.session_id)
+            return record.as_backend_session()
 
     async def prompt(self, session: BackendSession, content: str) -> str:
-        accepted = await (await self._client(session)).prompt(content)
+        accepted = await self._with_recovery(
+            session,
+            lambda client: client.prompt(content),
+        )
         return accepted.prompt_id
 
     async def events(
@@ -84,15 +113,24 @@ class PolytokenBackend(TaskBackend):
         *,
         after_sequence: int | None = None,
     ) -> AsyncIterator[BackendEvent]:
-        client = await self._client(session)
-        async for event in client.events(after_sequence=after_sequence):
-            yield event
+        current_session = session
+        last_sequence = after_sequence
+        while True:
+            client = await self._client(current_session)
+            try:
+                async for event in client.events(after_sequence=last_sequence):
+                    if event.sequence is not None:
+                        last_sequence = event.sequence
+                    yield event
+                return
+            except PolytokenConnectionRefused:
+                current_session = await self.resume(current_session)
 
     async def state(self, session: BackendSession) -> dict:
-        return await (await self._client(session)).state()
+        return await self._with_recovery(session, lambda client: client.state())
 
     async def history(self, session: BackendSession) -> dict:
-        return await (await self._client(session)).history()
+        return await self._with_recovery(session, lambda client: client.history())
 
     async def stop(self, session: BackendSession) -> bool:
         self._require_provider(session)
@@ -129,10 +167,16 @@ class PolytokenBackend(TaskBackend):
         *,
         effort: str | None = None,
     ) -> None:
-        await (await self._client(session)).set_model(model, effort=effort)
+        await self._with_recovery(
+            session,
+            lambda client: client.set_model(model, effort=effort),
+        )
 
     async def set_facet(self, session: BackendSession, facet: str) -> None:
-        await (await self._client(session)).set_facet(facet)
+        await self._with_recovery(
+            session,
+            lambda client: client.set_facet(facet),
+        )
 
     async def set_effort(
         self,
@@ -154,9 +198,12 @@ class PolytokenBackend(TaskBackend):
         interrogative_id: str,
         response: dict,
     ) -> None:
-        await (await self._client(session)).respond_interrogative(
-            interrogative_id,
-            response,
+        await self._with_recovery(
+            session,
+            lambda client: client.respond_interrogative(
+                interrogative_id,
+                response,
+            ),
         )
 
     async def close(self) -> None:
@@ -175,6 +222,17 @@ class PolytokenBackend(TaskBackend):
         client = PolytokenClient(record.port, credential)
         self._clients[session.session_id] = client
         return client
+
+    async def _with_recovery(
+        self,
+        session: BackendSession,
+        operation: Callable[[PolytokenClient], Awaitable[_ResultT]],
+    ) -> _ResultT:
+        try:
+            return await operation(await self._client(session))
+        except PolytokenConnectionRefused:
+            resumed = await self.resume(session)
+            return await operation(await self._client(resumed))
 
     async def _resolve_record(
         self,

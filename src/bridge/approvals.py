@@ -84,6 +84,15 @@ _REACTION_DECISIONS = {
     "❌": ("deny", "denied via reaction"),
 }
 
+# Native Polytoken plan emoji -> canonical handoff decision. The same exact
+# strings are rendered in the Discord prompt and accepted by both reaction and
+# typed-reply paths.
+_PLAN_DECISIONS_BY_EMOJI = {
+    "1️⃣": "implement_new_context",
+    "2️⃣": "implement_current_context",
+    "3️⃣": "cancel",
+}
+
 
 @dataclass
 class _PendingApproval:
@@ -138,6 +147,23 @@ class _PendingTuiAnswer:
     # exit_plan / free_text, and `list[int]` (0-based selected indices) for
     # multi_select. `source` is one of "reaction" | "reply" | "cancelled" |
     # "timeout" | "post_failed".
+    future: asyncio.Future
+    message_id: int | None = None
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class _PendingPlanHandoff:
+    """Native Polytoken plan interaction; never enters the TUI registries."""
+
+    interrogative_id: str
+    task_id: str
+    thread_id: int
+    title: str
+    display_path: str
+    target_facet: str
+    plan_text: str
+    action_labels: dict[str, str]
     future: asyncio.Future
     message_id: int | None = None
     created_at: float = field(default_factory=time.time)
@@ -287,6 +313,11 @@ class ApprovalRouter:
         self._tui_pending: dict[str, _PendingTuiAnswer] = {}
         self._tui_by_message_id: dict[int, _PendingTuiAnswer] = {}
         self._tui_by_thread_id: dict[int, list[_PendingTuiAnswer]] = {}
+        # Native Polytoken plan handoffs use a separate registry and typed result.
+        self._plan_pending: dict[tuple[str, str], _PendingPlanHandoff] = {}
+        self._plan_by_message_id: dict[int, _PendingPlanHandoff] = {}
+        self._plan_by_thread_id: dict[int, list[_PendingPlanHandoff]] = {}
+        self._recently_cancelled_plan_tasks: dict[str, float] = {}
         self._recently_cancelled_threads: dict[int, float] = {}  # thread_id -> cancel_timestamp
         self._lock = asyncio.Lock()
 
@@ -816,7 +847,188 @@ class ApprovalRouter:
         pending.future.set_result((decision, reason))
         return True
 
-    async def resolve_by_text(self, thread_id: int, text: str, author_is_bot: bool) -> bool:
+    async def resolve_plan_by_text(
+        self,
+        thread_id: int,
+        text: str,
+        author_is_bot: bool,
+        reply_to_message_id: int | None = None,
+    ) -> bool:
+        """Resolve a native plan by direct reply target, or an unambiguous thread fallback."""
+        if author_is_bot or not text.strip():
+            return False
+        async with self._lock:
+            if reply_to_message_id is not None:
+                pending = self._plan_by_message_id.get(reply_to_message_id)
+                if pending is None or pending.thread_id != thread_id:
+                    return False
+            else:
+                candidates = [
+                    item for item in self._plan_by_thread_id.get(thread_id, [])
+                    if not item.future.done()
+                ]
+                if len(candidates) != 1:
+                    return False
+                pending = candidates[0]
+        normalized_text = text.strip()
+        decision = _PLAN_DECISIONS_BY_EMOJI.get(normalized_text)
+        async with self._lock:
+            if pending.future.done():
+                return False
+            if decision is not None:
+                pending.future.set_result(decision)
+            else:
+                pending.future.set_result({"refuse": {"feedback": normalized_text}})
+        return True
+
+    async def resolve_plan_by_reaction(
+        self, message_id: int, emoji: str, user_is_self_bot: bool
+    ) -> bool:
+        """Resolve native plan reactions using canonical daemon decisions."""
+        if user_is_self_bot:
+            return False
+        decision = _PLAN_DECISIONS_BY_EMOJI.get(emoji)
+        if decision is None:
+            return False
+        async with self._lock:
+            pending = self._plan_by_message_id.get(message_id)
+        if pending is None:
+            return False
+        async with self._lock:
+            if pending.future.done():
+                return False
+            pending.future.set_result(decision)
+        return True
+
+    async def request_plan_handoff(
+        self,
+        *,
+        interrogative_id: str,
+        task_id: str,
+        thread_id: int,
+        title: str,
+        display_path: str,
+        target_facet: str,
+        plan_text: str,
+        action_labels: dict[str, str],
+        timeout: float | None = None,
+    ) -> tuple[str | dict[str, dict[str, str]], str]:
+        """Post and await a native plan review without using any TUI registry."""
+        if timeout is None:
+            timeout = self._tui_timeout
+        if self._bot is None:
+            return "cancel", "post_failed"
+        loop = asyncio.get_running_loop()
+        pending = _PendingPlanHandoff(
+            interrogative_id=interrogative_id,
+            task_id=task_id,
+            thread_id=thread_id,
+            title=title[:300],
+            display_path=display_path[:500],
+            target_facet=target_facet[:200],
+            plan_text=plan_text,
+            action_labels={key: value[:300] for key, value in action_labels.items()},
+            future=loop.create_future(),
+        )
+        # Keep the protocol body bounded before it reaches Discord. Labels are
+        # rendered separately below, so a large plan can never displace them.
+        pending.plan_text = pending.plan_text[:12000]
+        async with self._lock:
+            key = (task_id, interrogative_id)
+            existing = self._plan_pending.get(key)
+            if existing is not None:
+                pending = existing
+            else:
+                self._plan_pending[key] = pending
+                self._plan_by_thread_id.setdefault(thread_id, []).append(pending)
+                cancelled_at = self._recently_cancelled_plan_tasks.get(task_id)
+                if cancelled_at is not None and time.time() - cancelled_at < 5.0:
+                    pending.future.set_result("cancel")
+        if pending.message_id is None and not pending.future.done():
+            labels = pending.action_labels
+            body = (
+                f"📋 **{pending.title}**\n"
+                f"Path: `{pending.display_path}`\n"
+                f"Facet: `{pending.target_facet}`\n\n"
+                f"{pending.plan_text}\n\n"
+                f"1️⃣ {labels['implement_new_context']}\n"
+                f"2️⃣ {labels['implement_current_context']}\n"
+                f"3️⃣ {labels['cancel']}"
+            )
+            try:
+                message_ids = await self._bot.post(body, thread_id=thread_id)
+                if not message_ids:
+                    raise RuntimeError("Discord returned no plan prompt message")
+                pending.message_id = message_ids[0]
+                async with self._lock:
+                    self._plan_by_message_id[pending.message_id] = pending
+                await self._bot.add_reactions(
+                    pending.message_id, thread_id, list(_PLAN_DECISIONS_BY_EMOJI)
+                )
+            except Exception:
+                logger.exception("failed to post native Polytoken plan prompt")
+                if not pending.future.done():
+                    pending.future.set_result("cancel")
+        try:
+            result = await asyncio.wait_for(pending.future, timeout=timeout)
+            source = "reaction" if isinstance(result, str) else "reply"
+        except asyncio.TimeoutError:
+            result, source = "cancel", "timeout"
+        except asyncio.CancelledError:
+            result, source = "cancel", "cancelled"
+        finally:
+            await self._cleanup_plan(task_id, interrogative_id)
+        return result, source
+
+    async def cancel_native_plan(
+        self, interrogative_id: str, task_id: str | None = None
+    ) -> bool:
+        async with self._lock:
+            candidates = [
+                item for (owner_task_id, owner_id), item in self._plan_pending.items()
+                if owner_id == interrogative_id
+                and (task_id is None or owner_task_id == task_id)
+            ]
+        if len(candidates) != 1:
+            return False
+        pending = candidates[0]
+        if pending.future.done():
+            return False
+        pending.future.set_result("cancel")
+        return True
+
+    async def cancel_native_interactions(self, task_id: str) -> int:
+        async with self._lock:
+            now = time.time()
+            self._recently_cancelled_plan_tasks = {
+                owner_task_id: cancelled_at
+                for owner_task_id, cancelled_at in self._recently_cancelled_plan_tasks.items()
+                if now - cancelled_at < 5.0
+            }
+            self._recently_cancelled_plan_tasks[task_id] = now
+            pendings = [
+                item for item in self._plan_pending.values()
+                if item.task_id == task_id and not item.future.done()
+            ]
+        for pending in pendings:
+            pending.future.set_result("cancel")
+        return len(pendings)
+
+    async def _cleanup_plan(self, task_id: str, interrogative_id: str) -> None:
+        async with self._lock:
+            key = (task_id, interrogative_id)
+            pending = self._plan_pending.pop(key, None)
+            if pending is None:
+                return
+            if pending.message_id is not None:
+                self._plan_by_message_id.pop(pending.message_id, None)
+            items = self._plan_by_thread_id.get(pending.thread_id, [])
+            items[:] = [item for item in items if item.interrogative_id != interrogative_id]
+            if not items:
+                self._plan_by_thread_id.pop(pending.thread_id, None)
+
+    async def resolve_by_text(self, thread_id: int, text: str, author_is_bot: bool,
+                              reply_to_message_id: int | None = None) -> bool:
         """Called by the bot on a thread message. Resolves any pending approval for this thread
         as deny-with-reason only if the message contains non-whitespace text.
 
@@ -837,14 +1049,20 @@ class ApprovalRouter:
         if not stripped:
             return False
         async with self._lock:
-            # Find all pending approvals for this thread
-            candidates = [
-                p for p in self._by_request_id.values()
-                if p.thread_id == thread_id and not p.future.done()
-            ]
+            if reply_to_message_id is not None:
+                pending = self._by_message_id.get(reply_to_message_id)
+                if pending is None or pending.thread_id != thread_id:
+                    return False
+                candidates = [pending] if not pending.future.done() else []
+            else:
+                # Find all pending approvals for this thread
+                candidates = [
+                    p for p in self._by_request_id.values()
+                    if p.thread_id == thread_id and not p.future.done()
+                ]
         if not candidates:
             return False
-        # Most-recent-first: select by created_at
+        # Most-recent-first only applies to unreferenced legacy approval replies.
         pending = max(candidates, key=lambda p: p.created_at)
         # Mark this as the 'Discuss' path: the user replied with a course-correction
         # rather than a bare ❌. The decision is still 'deny' (the tool doesn't run as
@@ -1021,12 +1239,24 @@ class ApprovalRouter:
                     break
         return sorted(selected)
 
-    async def resolve_tui_by_text(self, thread_id: int, text: str, author_is_bot: bool) -> bool:
+    async def resolve_tui_by_text(
+        self,
+        thread_id: int,
+        text: str,
+        author_is_bot: bool,
+        reply_to_message_id: int | None = None,
+    ) -> bool:
         if author_is_bot:
             return False
         async with self._lock:
-            pendings = self._tui_by_thread_id.get(thread_id, [])
-            candidates = [p for p in pendings if not p.future.done()]
+            if reply_to_message_id is not None:
+                targeted = self._tui_by_message_id.get(reply_to_message_id)
+                if targeted is None or targeted.thread_id != thread_id:
+                    return False
+                candidates = [targeted] if not targeted.future.done() else []
+            else:
+                pendings = self._tui_by_thread_id.get(thread_id, [])
+                candidates = [p for p in pendings if not p.future.done()]
         if not candidates:
             return False
         # Most recently created wins

@@ -65,6 +65,27 @@ class InterrogativeRequested(EventAction):
 
 
 @dataclass(frozen=True)
+class PlanHandoffRequested(EventAction):
+    """A structured Polytoken plan review request.
+
+    This action is deliberately separate from the legacy Claude/Zellij TUI
+    prompt path. ``plan_path`` is retained for protocol fidelity, while the
+    bridge renders the human-facing display path and facet.
+    """
+
+    interrogative_id: str
+    prompt_id: str
+    question: str
+    plan_path: str
+    display_path: str
+    plan_text: str
+    target_facet: str
+    title: str
+    action_labels: dict[str, str]
+    raw_event: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class AskUserQuestions(EventAction):
     interrogative_id: str
     prompt_id: str
@@ -298,6 +319,48 @@ class PolytokenEventTranslator:
             for value in (interrogative_id, prompt_id, question, kind)
         ):
             return UnknownEvent("interrogative", dict(event))
+        if kind == "plan_handoff":
+            payload = event.get("plan_handoff")
+            if not isinstance(payload, dict):
+                return UnknownEvent("interrogative", dict(event))
+            required_strings = (
+                "plan_path",
+                "display_path",
+                "plan_text",
+                "target_facet",
+                "title",
+            )
+            if not all(isinstance(payload.get(key), str) for key in required_strings):
+                return UnknownEvent("interrogative", dict(event))
+            raw_labels = payload.get("action_labels")
+            if not isinstance(raw_labels, dict):
+                return UnknownEvent("interrogative", dict(event))
+            required_labels = (
+                "implement_new_context",
+                "implement_current_context",
+                "cancel",
+            )
+            if not all(
+                isinstance(raw_labels.get(key), str) for key in required_labels
+            ):
+                return UnknownEvent("interrogative", dict(event))
+            if "refuse" in raw_labels and not isinstance(raw_labels["refuse"], str):
+                return UnknownEvent("interrogative", dict(event))
+            labels = {key: raw_labels[key] for key in required_labels}
+            if isinstance(raw_labels.get("refuse"), str):
+                labels["refuse"] = raw_labels["refuse"]
+            return PlanHandoffRequested(
+                interrogative_id=interrogative_id,
+                prompt_id=prompt_id,
+                question=question,
+                plan_path=payload["plan_path"],
+                display_path=payload["display_path"],
+                plan_text=payload["plan_text"],
+                target_facet=payload["target_facet"],
+                title=payload["title"],
+                action_labels=labels,
+                raw_event=dict(event),
+            )
         if kind != "permission":
             return InterrogativeRequested(
                 interrogative_id=interrogative_id,

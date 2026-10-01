@@ -24,7 +24,7 @@ Runs as a small Python daemon (`aiohttp` + `discord.py`) on `127.0.0.1:8787`. Tw
 - Slash commands manage the lifecycle: `/start`, `/spawn`, `/list`, `/stop`, `/kill`, `/restart`, `/skill`, `/rename`, `/stats`, `/tasks`, `/pin`, `/unpin`.
 - The bridge mirrors assistant text, tool use (with fenced diffs for Edit/Write), subagent activity (live-updated embed per agent), and the session's task list back to its thread.
 - Discord replies in the thread relay into the pane; attachments are saved and their paths get inlined into the prompt so Claude reads them with the `Read` tool. Voice memos are auto-transcribed (Wispr Flow API or local `whisper`).
-- `AskUserQuestion` and `ExitPlanMode` round-trip through Discord reactions / text replies — no need to attach to the pane to answer.
+- `AskUserQuestion` and legacy Claude `ExitPlanMode` round-trip through Discord reactions / text replies — no need to attach to the pane to answer. Native Polytoken `plan_handoff` prompts use structured 1️⃣ new-context, 2️⃣ current-context, and 3️⃣ cancel decisions; a non-empty reply is sent as structured refusal feedback. Native plans never inject text into a Zellij pane.
 - The agent can attach files back by emitting `[[attach: /absolute/path]]` markers in its replies.
 
 A separate webhook URL at `~/.claude/discord-notify-webhook` is used as a fallback when the daemon isn't running, so you don't lose pings if you forgot to start it.
@@ -366,3 +366,17 @@ Tests use a `FakeBot` and in-memory SQLite, so the suite never hits real Discord
 ## License
 
 TBD.
+
+
+### Polytoken selection shortcuts
+
+In a Polytoken task thread, `/model model:`, `/effort level:`, and `/facet facet:`
+now offer searchable autocomplete like `/pin project:`. Model and effort choices
+come from the live session; `/model effort:` follows the model selected in that
+command. Facets combine Polytoken's shipped resources with global/project facet
+files and explicit configuration aliases. Polytoken validates a facet when selected.
+
+Type part of a name to filter beyond Discord's first 25 matches. No model or effort
+list is hardcoded or permanently cached. Models without advertised effort levels
+show no effort suggestions. Manual entry still works if discovery is unavailable;
+identifiers over Discord's 100-character choice limit must be typed manually.

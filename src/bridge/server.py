@@ -420,11 +420,40 @@ def make_message_dispatcher(
         async callable that dispatches messages in the correct order
     """
     async def _dispatch_message(msg):
-        # First, try to resolve any pending approval via text reply
-        if await approval_router.resolve_by_text(msg.channel.id, msg.content or "", msg.author.bot):
+        # Targeted native plan replies have highest precedence. A usable Discord
+        # reply reference must never fall back to another interaction in-thread.
+        reference = getattr(msg, "reference", None)
+        has_reply_reference = reference is not None
+        reply_to_message_id = getattr(reference, "message_id", None)
+        if has_reply_reference and not isinstance(reply_to_message_id, int):
+            # A malformed reference is still a targeted reply: never let it
+            # fall back to the most-recent interaction in the thread.
+            if await task_registry.maybe_route_message(msg):
+                return
+            await listener.deliver(msg)
+            return
+        if await approval_router.resolve_plan_by_text(
+            msg.channel.id,
+            msg.content or "",
+            msg.author.bot,
+            reply_to_message_id=reply_to_message_id,
+        ):
+            return
+        # Then generic approval replies (legacy path).
+        if await approval_router.resolve_by_text(
+            msg.channel.id,
+            msg.content or "",
+            msg.author.bot,
+            reply_to_message_id=reply_to_message_id,
+        ):
             return
         # Then, try to resolve any pending TUI answer via text reply
-        if await approval_router.resolve_tui_by_text(msg.channel.id, msg.content or "", msg.author.bot):
+        if await approval_router.resolve_tui_by_text(
+            msg.channel.id,
+            msg.content or "",
+            msg.author.bot,
+            reply_to_message_id=reply_to_message_id,
+        ):
             return
         # Then, check task threads for tool output routing
         if await task_registry.maybe_route_message(msg):
@@ -501,6 +530,10 @@ async def serve(secrets: Secrets, *, host: str = "127.0.0.1", port: int = 8787) 
         bot_self = bot_holder.get("bot")
         client_user = bot_self.client.user if bot_self and bot_self.client else None
         user_is_self_bot = bool(client_user and payload.user_id == client_user.id)
+        if await approval_router.resolve_plan_by_reaction(
+            payload.message_id, str(payload.emoji), user_is_self_bot
+        ):
+            return
         if await approval_router.resolve_by_reaction(payload.message_id, str(payload.emoji), user_is_self_bot):
             return
         await approval_router.resolve_tui_by_reaction(payload.message_id, str(payload.emoji), user_is_self_bot)

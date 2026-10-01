@@ -61,6 +61,9 @@ class FakeBot:
 
     _client: Any = field(default_factory=lambda: FakeClient())
     _post_calls: list[dict] = field(default_factory=list)
+    _next_message_id: int = 1001
+    _post_error: Exception | None = None
+    _reaction_error: Exception | None = None
     _thread_calls: list[dict] = field(default_factory=list)
     _channel_calls: list[dict] = field(default_factory=list)
     _archive_calls: list[dict] = field(default_factory=list)
@@ -77,9 +80,13 @@ class FakeBot:
         return FakeBotChannel()
 
     async def post(self, content: str, *, thread_id: int | None = None) -> list[int]:
-        """Fake post: record the call, return a fake message ID."""
+        """Fake post: record the call, return a unique fake message ID."""
         self._post_calls.append({"content": content, "thread_id": thread_id})
-        return [1001]
+        if self._post_error is not None:
+            raise self._post_error
+        message_id = self._next_message_id
+        self._next_message_id += 1
+        return [message_id]
 
     async def create_thread(self, name: str) -> int:
         """Fake create_thread: record the call, return a fake thread ID."""
@@ -98,8 +105,10 @@ class FakeBot:
         self._archive_calls.append({"thread_id": thread_id})
 
     async def add_reactions(self, message_id: int, thread_id: int, emoji: list[str]) -> None:
-        """Fake add_reactions: record the call."""
+        """Fake add_reactions: record the call and optionally fail."""
         self._reaction_calls.append({"message_id": message_id, "thread_id": thread_id, "emoji": emoji})
+        if self._reaction_error is not None:
+            raise self._reaction_error
 
     async def fetch_messageable(self, thread_id: int) -> FakeBotChannel:
         """Fake fetch_messageable: return a FakeBotChannel."""

@@ -11,8 +11,9 @@ from bridge.backends import (
     BackendEvent,
     BackendSession,
 )
+from bridge.approvals import ApprovalRouter
 from bridge.polytoken_client import PolytokenClientError
-from bridge.polytoken_events import PermissionRequested
+from bridge.polytoken_events import PermissionRequested, PlanHandoffRequested
 from bridge.state import get_task, upsert_task
 from bridge.tasks import TaskRegistry
 from tests.fakes import FakeBot, FakeZellij
@@ -34,6 +35,7 @@ class FakeMessage:
     content: str
     attachments: list = field(default_factory=list)
     author: FakeAuthor = field(default_factory=FakeAuthor)
+    reference: Any | None = None
 
 
 class FakeBackend:
@@ -130,10 +132,130 @@ class FakeBackend:
 class FakeApprovalRouter:
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
+        self.plan_requests: list[dict[str, Any]] = []
+        self.plan_result: tuple[object, str] = ("cancel", "reaction")
 
     async def request_permission(self, **kwargs: Any) -> tuple[str, str]:
         self.requests.append(kwargs)
         return ("allow", "approved")
+
+    async def request_plan_handoff(self, **kwargs: Any) -> tuple[object, str]:
+        self.plan_requests.append(kwargs)
+        return self.plan_result
+
+    async def cancel_native_interactions(self, _task_id: str) -> int:
+        return 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result,source,expected",
+    [
+        ("implement_new_context", "reaction", "implement_new_context"),
+        ("implement_current_context", "reaction", "implement_current_context"),
+        ("cancel", "reaction", "cancel"),
+        ({"refuse": {"feedback": "change it"}}, "reply", {"refuse": {"feedback": "change it"}}),
+    ],
+)
+async def test_native_plan_handoff_exact_response_contract(
+    in_memory_db, tmp_path, result, source, expected
+) -> None:
+    backend = FakeBackend(str(tmp_path))
+    approvals = FakeApprovalRouter()
+    approvals.plan_result = (result, source)
+    registry = TaskRegistry(
+        in_memory_db, FakeBot(), FakeZellij(), approval_router=approvals, backend=backend
+    )
+    task = await registry.spawn_task(str(tmp_path))
+    action = PlanHandoffRequested(
+        interrogative_id="i-plan",
+        prompt_id="p-plan",
+        question="Review",
+        plan_path="/tmp/plan.md",
+        display_path="plan.md",
+        plan_text="# Plan",
+        target_facet="execute",
+        title="Plan",
+        action_labels={
+            "implement_new_context": "new",
+            "implement_current_context": "current",
+            "cancel": "cancel",
+        },
+        raw_event={},
+    )
+    try:
+        await registry._handle_backend_action(task, action)
+        await asyncio.sleep(0)
+        await asyncio.gather(*registry._native_plan_handler_tasks.values(), return_exceptions=True)
+    finally:
+        await registry.stop_task(task.task_id)
+    assert backend.responses == [("i-plan", {"kind": "plan_handoff_answer", "decision": expected})]
+    assert approvals.plan_requests[0]["title"] == "Plan"
+    assert registry._zellij._write_calls == []
+    assert registry._zellij._send_keys_calls == []
+    assert registry._zellij._close_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "emoji,expected",
+    [
+        ("1️⃣", "implement_new_context"),
+        ("2️⃣", "implement_current_context"),
+        ("3️⃣", "cancel"),
+    ],
+)
+async def test_native_plan_typed_alias_real_router_backend_envelope(
+    in_memory_db, tmp_path, emoji, expected
+) -> None:
+    backend = FakeBackend(str(tmp_path))
+    bot = FakeBot()
+    approvals = ApprovalRouter(bot, in_memory_db, tui_timeout=10.0)
+    registry = TaskRegistry(
+        in_memory_db, bot, FakeZellij(), approval_router=approvals, backend=backend
+    )
+    task = await registry.spawn_task(str(tmp_path))
+    action = PlanHandoffRequested(
+        interrogative_id="i-typed-plan",
+        prompt_id="p-typed-plan",
+        question="Review",
+        plan_path="/tmp/plan.md",
+        display_path="plan.md",
+        plan_text="# Plan",
+        target_facet="execute",
+        title="Typed plan",
+        action_labels={
+            "implement_new_context": "new",
+            "implement_current_context": "current",
+            "cancel": "cancel",
+        },
+        raw_event={},
+    )
+    try:
+        await registry._handle_backend_action(task, action)
+        for _ in range(100):
+            if approvals._plan_by_message_id:
+                break
+            await asyncio.sleep(0.01)
+        assert len(approvals._plan_by_message_id) == 1
+        message_id = next(iter(approvals._plan_by_message_id))
+        assert await approvals.resolve_plan_by_text(
+            task.thread_id, emoji, False, message_id
+        )
+        await asyncio.gather(
+            *registry._native_plan_handler_tasks.values(), return_exceptions=True
+        )
+    finally:
+        await registry.stop_task(task.task_id)
+    assert backend.responses == [
+        ("i-typed-plan", {"kind": "plan_handoff_answer", "decision": expected})
+    ]
+    assert approvals._plan_pending == {}
+    assert approvals._plan_by_message_id == {}
+    assert approvals._plan_by_thread_id == {}
+    assert registry._zellij._write_calls == []
+    assert registry._zellij._send_keys_calls == []
+    assert registry._zellij._close_calls == []
 
 
 @pytest.mark.asyncio
