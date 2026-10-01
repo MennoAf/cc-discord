@@ -16,6 +16,7 @@ from bridge import weft
 from bridge.approvals import ApprovalRouter
 from bridge.authorization import DiscordAuthorizer
 from bridge.bot import Bot, BotNotReady
+from bridge.build_info import build_id
 from bridge.listener import Listener, _PendingAsk
 from bridge.secrets import Secrets
 from bridge import tasks as tasks_module
@@ -25,6 +26,7 @@ from bridge.zellij import ZellijManager
 from bridge import state
 
 logger = logging.getLogger(__name__)
+BUILD_ID_KEY = web.AppKey("build_id", str)
 
 
 def _clamp_timeout(secs: float) -> float:
@@ -296,9 +298,16 @@ async def _handle_health(request: web.Request) -> web.Response:
         "bot_connected": bot.is_ready,
         "channel_id": bot.channel_id,
         "uptime_secs": uptime_secs,
+        "build_id": request.app[BUILD_ID_KEY],
     }
+    registry = request.app.get(TASK_REGISTRY_KEY)
+    sessions = registry.backend_health() if registry is not None else []
+    response["backend_sessions"] = sessions
+    response["healthy"] = bot.is_ready and all(
+        session["status"] == "healthy" for session in sessions
+    )
     return web.Response(
-        status=200,
+        status=200 if response["healthy"] else 503,
         text=json.dumps(response),
         content_type="application/json",
     )
@@ -469,6 +478,7 @@ async def build_app(bot: Bot, *, started_at: float | None = None) -> web.Applica
     app = web.Application()
     app[BOT_KEY] = bot
     app[STARTED_AT_KEY] = started_at if started_at is not None else time.monotonic()
+    app[BUILD_ID_KEY] = build_id()
     app.router.add_post("/v1/notify", _handle_notify)
     app.router.add_post("/v1/ask", _handle_ask)
     app.router.add_get("/v1/health", _handle_health)
@@ -516,6 +526,8 @@ async def serve(secrets: Secrets, *, host: str = "127.0.0.1", port: int = 8787) 
         approval_router,
         backend=backend,
     )
+    if backend_name == "polytoken":
+        backend.bind_session_updates(task_registry.update_backend_session)
     await task_registry.load_from_db(reconcile_with_zellij=True)
 
     # Dispatcher closures call into approval_router/task_registry; both are

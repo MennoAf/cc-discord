@@ -19,6 +19,7 @@ import click
 
 import bridge
 from bridge import metrics, state
+from bridge.build_info import build_id
 from bridge.tasks import HOOKS_DIR
 from bridge.bot import Bot
 from bridge.secrets import SECRETS_FILE, SecretsError, load_secrets, write_secrets, Secrets, secrets_file_perms
@@ -71,6 +72,12 @@ async def _validate_token_and_post_test(secrets: Secrets) -> bool:
 def cli() -> None:
     """Claude Code <-> Discord bridge daemon."""
     pass
+
+
+@cli.command("build-id")
+def print_build_id() -> None:
+    """Print source identity for verified installation and restart checks."""
+    click.echo(build_id())
 
 
 @cli.command()
@@ -264,7 +271,7 @@ def doctor() -> None:
         req = urllib.request.Request(health_url)
         response = urllib.request.urlopen(req, timeout=2)
         data = json.loads(response.read().decode("utf-8"))
-        if response.status == 200 and data.get("bot_connected") is True:
+        if response.status == 200 and data.get("healthy", data.get("bot_connected")) is True:
             click.echo(f"[ok] Daemon health — {bridge_url}/v1/health returns bot_connected: true")
         elif response.status == 200 and data.get("bot_connected") is False:
             click.echo(f"[warn] Daemon health — {bridge_url}/v1/health returns bot_connected: false", err=True)
@@ -272,6 +279,17 @@ def doctor() -> None:
         else:
             click.echo(f"[fail] Daemon health — {bridge_url}/v1/health returned unexpected status", err=True)
             failed = True
+    except urllib.error.HTTPError as exc:
+        if exc.code == 503:
+            data = json.loads(exc.read().decode("utf-8"))
+            degraded = [
+                item.get("session_id") for item in data.get("backend_sessions", [])
+                if item.get("status") != "healthy"
+            ]
+            click.echo(f"[fail] Daemon delivery degraded — sessions: {degraded}", err=True)
+        else:
+            click.echo(f"[fail] Daemon health — HTTP {exc.code}", err=True)
+        failed = True
     except Exception as e:
         click.echo(f"[fail] Daemon health — {bridge_url}/v1/health unreachable ({type(e).__name__})", err=True)
         failed = True

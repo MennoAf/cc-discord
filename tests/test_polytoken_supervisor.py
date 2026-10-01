@@ -246,6 +246,7 @@ async def test_resume_creates_private_credential_when_missing(
     tmp_path: Path,
 ) -> None:
     credential = tmp_path / "credential.json"
+    (tmp_path / "log.jsonl").write_text("saved session history\n")
     record = session_row(
         project_path=str(tmp_path),
         credential_file_path=str(credential),

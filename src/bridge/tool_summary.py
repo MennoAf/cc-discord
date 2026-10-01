@@ -77,7 +77,17 @@ def summarize(tool_name: str, tool_input: dict, tool_response: dict | None) -> s
 
     if tool_name == "Grep":
         pat = tool_input.get("pattern", "?")
-        path = _short_path(tool_input.get("path", "")) if tool_input.get("path") else ""
+        raw_path = tool_input.get("path")
+        if isinstance(raw_path, list) and all(isinstance(p, str) for p in raw_path):
+            path = _truncate(
+                ", ".join(_short_path(p) for p in raw_path), 80
+            )
+        elif isinstance(raw_path, str):
+            path = _short_path(raw_path) if raw_path else ""
+        elif raw_path is None:
+            path = ""
+        else:
+            raise ValueError("Grep path must be a string or a list of strings")
         return f"{_EMOJI_SEARCH if not failed else _EMOJI_FAIL} Grep: {pat}{(' in ' + path) if path else ''}"
 
     if tool_name in ("WebFetch", "WebSearch"):

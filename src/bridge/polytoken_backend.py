@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TypeVar
+from pathlib import Path
 from urllib.parse import urlparse
 
 from bridge.backends import (
@@ -50,6 +51,17 @@ class PolytokenBackend(TaskBackend):
         self._supervisor = supervisor or PolytokenSupervisor()
         self._clients: dict[str, PolytokenClient] = {}
         self._recovery_lock = asyncio.Lock()
+        self._session_listener: Callable[[BackendSession], Awaitable[None]] | None = None
+
+    def bind_session_updates(
+        self, listener: Callable[[BackendSession], Awaitable[None]],
+    ) -> None:
+        """Persist refreshed connection metadata in the owning task registry."""
+        self._session_listener = listener
+
+    async def _session_updated(self, session: BackendSession) -> None:
+        if self._session_listener is not None:
+            await self._session_listener(session)
 
     @classmethod
     async def create(
@@ -86,10 +98,21 @@ class PolytokenBackend(TaskBackend):
                 )
                 keep_probe = False
                 try:
-                    if await probe.health():
+                    try:
+                        healthy = await probe.health()
+                    except PolytokenConnectionRefused:
+                        healthy = False
+                    else:
+                        if not healthy:
+                            raise PolytokenBackendError(
+                                f"live session {session.session_id} failed health; "
+                                "refusing to launch a duplicate daemon"
+                            )
+                    if healthy:
                         await self._drop_client(session.session_id)
                         self._clients[session.session_id] = probe
                         keep_probe = True
+                        await self._session_updated(record.as_backend_session())
                         return record.as_backend_session()
                 finally:
                     if not keep_probe:
@@ -98,6 +121,7 @@ class PolytokenBackend(TaskBackend):
             else:
                 record = await self._supervisor.resume(session)
             await self._drop_client(session.session_id)
+            await self._session_updated(record.as_backend_session())
             return record.as_backend_session()
 
     async def prompt(self, session: BackendSession, content: str) -> str:
@@ -127,15 +151,15 @@ class PolytokenBackend(TaskBackend):
                 current_session = await self.resume(current_session)
 
     async def state(self, session: BackendSession) -> dict:
-        return await self._with_recovery(session, lambda client: client.state())
+        return await self._with_recovery(session, lambda client: client.state(), read_only=True)
 
     async def history(self, session: BackendSession) -> dict:
-        return await self._with_recovery(session, lambda client: client.history())
+        return await self._with_recovery(session, lambda client: client.history(), read_only=True)
 
     async def stop(self, session: BackendSession) -> bool:
         self._require_provider(session)
         try:
-            await (await self._client(session)).terminate()
+            await (await self._client(session, recover_missing=False)).terminate()
         except PolytokenClientError as exc:
             if exc.status is None:
                 return False
@@ -156,7 +180,7 @@ class PolytokenBackend(TaskBackend):
 
         self._require_provider(session)
         try:
-            await (await self._client(session)).terminate()
+            await (await self._client(session, recover_missing=False)).terminate()
         finally:
             await self._drop_client(session.session_id)
 
@@ -212,31 +236,54 @@ class PolytokenBackend(TaskBackend):
         for client in clients:
             await client.close()
 
-    async def _client(self, session: BackendSession) -> PolytokenClient:
+    async def _client(
+        self, session: BackendSession, *, recover_missing: bool = True,
+    ) -> PolytokenClient:
         self._require_provider(session)
         existing = self._clients.get(session.session_id)
-        if existing is not None:
+        if existing is not None and (
+            not recover_missing
+            or (session.credential_file and Path(session.credential_file).is_file())
+        ):
             return existing
-        record = await self._resolve_record(session)
+        if existing is not None:
+            await self._drop_client(session.session_id)
+        record = await self._resolve_record(session, recover_missing=recover_missing)
         credential = DaemonCredential.load(record.credential_file_path)
         client = PolytokenClient(record.port, credential)
         self._clients[session.session_id] = client
+        await self._session_updated(record.as_backend_session())
         return client
 
     async def _with_recovery(
         self,
         session: BackendSession,
         operation: Callable[[PolytokenClient], Awaitable[_ResultT]],
+        *,
+        read_only: bool = False,
     ) -> _ResultT:
         try:
             return await operation(await self._client(session))
         except PolytokenConnectionRefused:
             resumed = await self.resume(session)
             return await operation(await self._client(resumed))
+        except PolytokenClientError as exc:
+            # A pooled socket can disconnect instead of refusing a connect.
+            # Retry read-only requests only after confirming the daemon is gone.
+            # A prompt may already have been accepted: never replay that POST.
+            if (
+                not read_only or exc.status is not None
+                or await self._supervisor.find_session(session.session_id) is not None
+            ):
+                raise
+            resumed = await self.resume(session)
+            return await operation(await self._client(resumed))
 
     async def _resolve_record(
         self,
         session: BackendSession,
+        *,
+        recover_missing: bool = True,
     ) -> PolytokenSessionRecord:
         record = await self._supervisor.find_session(session.session_id)
         if record is not None:
@@ -255,12 +302,22 @@ class PolytokenBackend(TaskBackend):
             raise PolytokenBackendError(
                 f"session {session.session_id} endpoint has no port"
             )
+        if not recover_missing:
+            return PolytokenSessionRecord(
+                session_id=session.session_id, port=parsed.port, pid=0,
+                project_path=session.cwd,
+                credential_file_path=session.credential_file,
+            )
+        # A removed registry entry is a stopped daemon, not an invitation to
+        # reuse its saved port. Resume before loading a credential that orderly
+        # shutdown may have deleted. Never rotate a live daemon's credential.
+        resumed = await self.resume(session)
         return PolytokenSessionRecord(
-            session_id=session.session_id,
-            port=parsed.port,
+            session_id=resumed.session_id,
+            port=int(urlparse(resumed.endpoint).port),
             pid=0,
-            project_path=session.cwd,
-            credential_file_path=session.credential_file,
+            project_path=resumed.cwd,
+            credential_file_path=resumed.credential_file,
         )
 
     async def _drop_client(self, session_id: str) -> None:

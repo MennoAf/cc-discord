@@ -713,6 +713,7 @@ class Task:
     # string means "not set yet" (so the first state transition takes effect
     # even if the thread name happens to already start with a green dot).
     status_indicator: str = ""
+    backend_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
     @classmethod
     def from_row(cls, row: TaskRow) -> "Task":
@@ -783,6 +784,7 @@ class TaskRegistry:
         self._native_plan_completed: dict[tuple[str, str], float] = {}
         self._backend_event_tasks: dict[str, asyncio.Task] = {}
         self._backend_translators: dict[str, PolytokenEventTranslator] = {}
+        self._backend_errors: dict[str, str] = {}
         # Per-task locks serializing _stream_assistant_progress so a Stop
         # event can't race a still-in-flight PostToolUse streamer (which
         # was causing both duplicate messages AND, after the fix for
@@ -935,9 +937,12 @@ class TaskRegistry:
                 task.task_id[:8],
             )
             return
+        # Recovery callbacks need to find this task while state() resumes it.
+        await self._index(task)
         try:
             backend_state = await self._backend.state(self._backend_session(task))
         except BackendError as exc:
+            self._backend_errors[task.task_id] = type(exc).__name__
             logger.warning(
                 "Polytoken task %s is not reachable during recovery; "
                 "no remote native-plan response was confirmed: %s",
@@ -961,6 +966,7 @@ class TaskRegistry:
                 "archive": True,
             })
             return
+        self._backend_errors.pop(task.task_id, None)
         pending_interrogatives = backend_state.get("pending_interrogatives")
         if isinstance(pending_interrogatives, list):
             logger.info(
@@ -1092,8 +1098,62 @@ class TaskRegistry:
             credential_file=task.backend_credential_file,
         )
 
+    async def update_backend_session(self, session: BackendSession) -> None:
+        """Save connection changes from discovery and automatic recovery."""
+        task = self.get_by_session_id(session.session_id)
+        if task is None or task.provider != session.provider:
+            return
+        if (task.backend_endpoint, task.backend_credential_file) == (
+            session.endpoint, session.credential_file,
+        ):
+            return
+        task.backend_endpoint = session.endpoint
+        task.backend_credential_file = session.credential_file
+        await self._persist(task)
+        logger.info(
+            "saved recovered backend endpoint task=%s session=%s endpoint=%s",
+            task.task_id[:8], session.session_id, session.endpoint,
+        )
+
+    def backend_health(self) -> list[dict[str, object]]:
+        """Report delivery health without launching daemons during a GET."""
+        results = []
+        for task in self._by_task_id.values():
+            if task.provider != "polytoken" or (
+                task.status not in {"running", "spawning"}
+                and task.task_id not in self._backend_errors
+            ):
+                continue
+            consumer = self._backend_event_tasks.get(task.task_id)
+            error = self._backend_errors.get(task.task_id)
+            ready = (
+                task.status == "running" and error is None
+                and consumer is not None and not consumer.done()
+            )
+            results.append({
+                "task_id": task.task_id,
+                "session_id": task.current_claude_session_id,
+                "status": "healthy" if ready else "degraded",
+                "reason": error or (None if ready else "event_consumer_unavailable"),
+            })
+        return results
+
+    def _backend_consumer_done(self, task_id: str, consumer: asyncio.Task) -> None:
+        if consumer.cancelled():
+            return
+        error = consumer.exception()
+        if error is not None:
+            self._backend_errors[task_id] = type(error).__name__
+            logger.error(
+                "Polytoken event consumer failed task=%s; watchdog will restart it",
+                task_id[:8], exc_info=(type(error), error, error.__traceback__),
+            )
+
     def _start_backend_events(self, task: Task) -> None:
-        if self._backend is None or task.provider == "claude":
+        if (
+            self._backend is None or task.provider == "claude"
+            or task.status not in {"running", "spawning"}
+        ):
             return
         existing = self._backend_event_tasks.get(task.task_id)
         if existing is not None and not existing.done():
@@ -1103,6 +1163,9 @@ class TaskRegistry:
             name=f"polytoken-events-{task.task_id[:8]}",
         )
         self._backend_event_tasks[task.task_id] = consumer
+        consumer.add_done_callback(
+            lambda done: self._backend_consumer_done(task.task_id, done)
+        )
 
     async def _cancel_native_interactions(self, task_id: str) -> None:
         """Resolve native plan futures before stopping the event consumer/backend."""
@@ -1120,6 +1183,7 @@ class TaskRegistry:
         await self._cancel_native_interactions(task_id)
         consumer = self._backend_event_tasks.pop(task_id, None)
         self._backend_translators.pop(task_id, None)
+        self._backend_errors.pop(task_id, None)
         if consumer is None or consumer.done():
             return
         if consumer is asyncio.current_task():
@@ -1149,17 +1213,20 @@ class TaskRegistry:
                     after_sequence=translator.last_sequence,
                 ):
                     reconnect_delay = 0.25
+                    self._backend_errors.pop(task_id, None)
                     for action in translator.translate(envelope):
                         await self._handle_backend_action(task, action)
             except asyncio.CancelledError:
                 raise
             except BackendError as exc:
+                self._backend_errors[task_id] = type(exc).__name__
                 logger.warning(
                     "Polytoken event stream disconnected for task %s: %s",
                     task.task_id[:8],
                     exc,
                 )
             except (discord.HTTPException, BotNotReady) as exc:
+                self._backend_errors[task_id] = type(exc).__name__
                 logger.warning(
                     "Discord delivery failed for Polytoken task %s: %s",
                     task.task_id[:8],
@@ -1671,6 +1738,24 @@ class TaskRegistry:
         now = int(time.time())
         running = [t for t in self._by_task_id.values() if t.status == "running"]
         for task in running:
+            if task.provider == "polytoken" and self._backend is not None:
+                # Idle SSE streams may never produce an event. Probe state to
+                # detect dead daemons and repair ended consumers every pass.
+                async with task.backend_lock:
+                    if task.status != "running":
+                        continue
+                    try:
+                        await self._backend.state(self._backend_session(task))
+                    except BackendError as exc:
+                        self._backend_errors[task.task_id] = type(exc).__name__
+                        logger.warning(
+                            "Polytoken liveness probe failed task=%s: %s",
+                            task.task_id[:8], exc,
+                        )
+                    else:
+                        self._backend_errors.pop(task.task_id, None)
+                    self._start_backend_events(task)
+                continue
             pane_id = task.zellij_pane_id
             if not pane_id:
                 continue
@@ -2197,10 +2282,13 @@ class TaskRegistry:
             return True
         prompt = " ".join(parts)
         try:
-            await self._backend.prompt(
-                self._backend_session(task),
-                prompt,
-            )
+            async with task.backend_lock:
+                if task.status not in {"running", "spawning"}:
+                    return True
+                await self._backend.prompt(
+                    self._backend_session(task),
+                    prompt,
+                )
         except BackendError as exc:
             logger.exception(
                 "failed to deliver prompt to task %s",
@@ -4236,16 +4324,17 @@ class TaskRegistry:
                 raise TaskSpawnError(
                     f"task {task.task_id[:8]} backend is unavailable"
                 )
-            await self._cancel_native_interactions(task.task_id)
-            await self._cancel_backend_events(task.task_id)
-            stopped = await self._backend.stop(
-                self._backend_session(task)
-            )
-            if not stopped:
-                return False
-            await self._mark_stopped(task)
-            await self._cancel_backend_events(task.task_id)
-            return True
+            async with task.backend_lock:
+                await self._cancel_native_interactions(task.task_id)
+                await self._cancel_backend_events(task.task_id)
+                stopped = await self._backend.stop(
+                    self._backend_session(task)
+                )
+                if not stopped:
+                    return False
+                await self._mark_stopped(task)
+                await self._cancel_backend_events(task.task_id)
+                return True
 
         if task.zellij_pane_id is None:
             # Mid-spawn; treat as immediate fail-safe stop
@@ -4294,31 +4383,32 @@ class TaskRegistry:
                 raise TaskSpawnError(
                     f"task {task.task_id[:8]} backend is unavailable"
                 )
-            await self._cancel_native_interactions(task.task_id)
-            await self._cancel_backend_events(task.task_id)
-            await self._backend.kill(self._backend_session(task))
-            task.status = "crashed"
-            task.last_activity = int(time.time())
-            await self._persist(task)
-            await self._archive_thread(task.thread_id)
-            await self._cancel_backend_events(task.task_id)
-            self._by_thread_id.pop(task.thread_id, None)
-            if task.current_claude_session_id:
-                self._by_session_id.pop(
-                    task.current_claude_session_id,
-                    None,
-                )
-            await self._stop_typing(task.task_id)
-            self._aggregators.pop(task.task_id, None)
-            self._rolling_indicators.pop(task.task_id, None)
-            handler_task = self._tui_handler_tasks.pop(task.task_id, None)
-            if handler_task is not None and not handler_task.done():
-                handler_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await handler_task
-            self._streamer_locks.pop(task.task_id, None)
-            _cleanup_task_artifacts(task_id)
-            return
+            async with task.backend_lock:
+                await self._cancel_native_interactions(task.task_id)
+                await self._cancel_backend_events(task.task_id)
+                await self._backend.kill(self._backend_session(task))
+                task.status = "crashed"
+                task.last_activity = int(time.time())
+                await self._persist(task)
+                await self._archive_thread(task.thread_id)
+                await self._cancel_backend_events(task.task_id)
+                self._by_thread_id.pop(task.thread_id, None)
+                if task.current_claude_session_id:
+                    self._by_session_id.pop(
+                        task.current_claude_session_id,
+                        None,
+                    )
+                await self._stop_typing(task.task_id)
+                self._aggregators.pop(task.task_id, None)
+                self._rolling_indicators.pop(task.task_id, None)
+                handler_task = self._tui_handler_tasks.pop(task.task_id, None)
+                if handler_task is not None and not handler_task.done():
+                    handler_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await handler_task
+                self._streamer_locks.pop(task.task_id, None)
+                _cleanup_task_artifacts(task_id)
+                return
 
         if task.zellij_pane_id is not None:
             try:
@@ -4370,18 +4460,19 @@ class TaskRegistry:
                 raise TaskRestartError(
                     f"{task.provider} backend is unavailable"
                 )
-            resumed = await self._backend.resume(
-                self._backend_session(task)
-            )
-            task.current_claude_session_id = resumed.session_id
-            task.backend_endpoint = resumed.endpoint
-            task.backend_credential_file = resumed.credential_file
-            task.status = "running"
-            task.last_activity = int(time.time())
-            await self._index(task)
-            await self._persist(task)
-            self._start_backend_events(task)
-            return task
+            async with task.backend_lock:
+                resumed = await self._backend.resume(
+                    self._backend_session(task)
+                )
+                task.current_claude_session_id = resumed.session_id
+                task.backend_endpoint = resumed.endpoint
+                task.backend_credential_file = resumed.credential_file
+                task.status = "running"
+                task.last_activity = int(time.time())
+                await self._index(task)
+                await self._persist(task)
+                self._start_backend_events(task)
+                return task
 
         pane_id = task.zellij_pane_id
         pane_alive = pane_id is not None and await self._is_pane_alive(pane_id)

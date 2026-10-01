@@ -182,6 +182,29 @@ Load it:
 launchctl load -w ~/Library/LaunchAgents/local.claude-discord-bridge.plist
 ```
 
+To deploy later changes to an existing macOS uv tool installation, run from
+the intended checkout:
+
+```bash
+uv run python scripts/deploy-macos.py
+```
+
+This runs the suite, builds and installs a wheel with dependencies constrained
+to `uv.lock`, restarts the LaunchAgent,
+and verifies that the installed and running source hashes match the tested
+checkout. A failed installation or health check restores the previous tool.
+Backups remain under `~/.local/state/claude-discord-bridge/deployments/`.
+`claude-discord-bridge build-id` prints the installed source identity.
+
+`GET /v1/health` reports Discord readiness, source identity, and Polytoken
+session delivery health. Degraded delivery returns HTTP 503 even when the bot
+is connected. The existing watchdog probes running Polytoken sessions,
+resumes daemons with saved history, saves new endpoints, and restarts failed
+event readers. Explicitly stopped sessions stay stopped. Missing credentials
+are recreated only for a dead session with saved history; invalid credentials
+for a live daemon still fail visibly. Ambiguous prompt failures are never
+automatically replayed, because the daemon may already have accepted them.
+
 `PATH` must include wherever your `zellij` and `claude` binaries live (Homebrew, cargo, nix) — launchd agents don't inherit your shell's `PATH`. Tail the log with `tail -f ~/Library/Logs/claude-discord-bridge.log`. To stop: `launchctl unload ~/Library/LaunchAgents/local.claude-discord-bridge.plist`.
 
 ### 7. Verify

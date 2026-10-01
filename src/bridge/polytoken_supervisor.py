@@ -200,6 +200,11 @@ class PolytokenSupervisor:
             )
         credential_path = Path(session.credential_file)
         if not credential_path.is_file():
+            if not (credential_path.parent / "log.jsonl").is_file():
+                raise PolytokenSupervisorError(
+                    f"cannot recreate credential: session {session.session_id} "
+                    "has no saved history beside its credential"
+                )
             _create_daemon_credential(credential_path)
         if not Path(session.cwd).is_dir():
             raise PolytokenSupervisorError(

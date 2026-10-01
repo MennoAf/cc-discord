@@ -163,7 +163,7 @@ async def test_health_bot_not_ready(client, fake_bot):
     """GET /v1/health with bot not ready returns bot_connected: false."""
     fake_bot.set_ready(False)
     resp = await client.get("/v1/health")
-    assert resp.status == 200
+    assert resp.status == 503
     body = await resp.json()
     assert body["bot_connected"] is False
     assert body["channel_id"] == 12345
