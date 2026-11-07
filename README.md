@@ -204,6 +204,10 @@ event readers. Explicitly stopped sessions stay stopped. Missing credentials
 are recreated only for a dead session with saved history; invalid credentials
 for a live daemon still fail visibly. Ambiguous prompt failures are never
 automatically replayed, because the daemon may already have accepted them.
+Headless recovery identifies its harness as `discord` and includes up to 4 KiB
+of daemon stderr when launch fails. Discord login errors propagate at startup;
+if readiness takes longer than 30 seconds, startup releases its resources and
+exits so launchd can restart the bridge instead of leaving it disconnected.
 
 `PATH` must include wherever your `zellij` and `claude` binaries live (Homebrew, cargo, nix) — launchd agents don't inherit your shell's `PATH`. Tail the log with `tail -f ~/Library/Logs/claude-discord-bridge.log`. To stop: `launchctl unload ~/Library/LaunchAgents/local.claude-discord-bridge.plist`.
 

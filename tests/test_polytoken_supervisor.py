@@ -173,6 +173,8 @@ async def test_resume_launches_headless_daemon_and_rediscovers(
         [
             "polytoken",
             "daemon",
+            "--harness-type",
+            "discord",
             "--resume",
             "--session-id",
             "s-1",

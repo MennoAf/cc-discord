@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import contextlib
 import logging
 from pathlib import Path
 from typing import Awaitable, Callable, TypeVar
@@ -216,11 +215,38 @@ class Bot:
         Caller must `await close()` to shut down cleanly."""
         self._task = asyncio.create_task(self._client.start(self._token))
 
+    async def wait_until_ready(self, *, timeout: float = 30.0) -> None:
+        """Require a live gateway and surface login errors or startup stalls."""
+        ready = asyncio.create_task(self._ready.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {self._task, ready}, timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if self._task in done:
+                self._task.result()  # Propagate the original login error.
+                raise RuntimeError("Discord gateway exited before becoming ready")
+            if ready not in done:
+                raise TimeoutError(
+                    f"Discord did not become ready within {timeout:g} seconds"
+                )
+            if not self.is_ready:
+                raise RuntimeError("Discord gateway closed before becoming ready")
+        finally:
+            ready.cancel()
+            await asyncio.gather(ready, return_exceptions=True)
+
     async def close(self) -> None:
+        if hasattr(self, "_task") and not self._task.done():
+            self._task.cancel()
         await self._client.close()
         if hasattr(self, "_task"):
-            with contextlib.suppress(Exception):
-                await self._task
+            result, = await asyncio.gather(self._task, return_exceptions=True)
+            if isinstance(result, Exception):
+                logger.error(
+                    "Discord gateway task failed: %s", result,
+                    exc_info=(type(result), result, result.__traceback__),
+                )
 
     async def post(self, message: str, *, thread_id: int | None = None) -> list[int]:
         """Post `message` to the configured channel (or thread within it).

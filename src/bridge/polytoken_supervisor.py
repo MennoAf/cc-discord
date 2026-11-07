@@ -86,13 +86,46 @@ async def _default_runner(argv: list[str], cwd: str | None) -> CommandResult:
     )
 
 
+class _DaemonProcess:
+    """Drain daemon stderr continuously while retaining only its last 4 KiB."""
+
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
+        self._process = process
+        self._stderr_tail = b""
+        self._stderr_task = asyncio.create_task(
+            self._drain_stderr(), name=f"polytoken-stderr-{process.pid}",
+        )
+
+    @property
+    def returncode(self) -> int | None:
+        return self._process.returncode
+
+    @property
+    def stderr_tail(self) -> str:
+        return self._stderr_tail.decode("utf-8", errors="replace").strip()
+
+    async def _drain_stderr(self) -> None:
+        assert self._process.stderr is not None
+        while chunk := await self._process.stderr.read(4096):
+            self._stderr_tail = (self._stderr_tail + chunk)[-4096:]
+
+    def terminate(self) -> None:
+        self._process.terminate()
+
+    async def wait(self) -> int:
+        returncode = await self._process.wait()
+        await self._stderr_task
+        return returncode
+
+
 async def _default_launcher(argv: list[str]) -> ProcessHandle:
-    return await asyncio.create_subprocess_exec(
+    process = await asyncio.create_subprocess_exec(
         *argv,
         stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
+    return _DaemonProcess(process)
 
 
 class PolytokenSupervisor:
@@ -215,6 +248,8 @@ class PolytokenSupervisor:
             [
                 self._binary,
                 "daemon",
+                "--harness-type",
+                "discord",
                 "--resume",
                 "--session-id",
                 session.session_id,
@@ -233,18 +268,23 @@ class PolytokenSupervisor:
                 return record
             if process.returncode is not None:
                 returncode = await process.wait()
+                # Injected launchers may omit optional stderr diagnostics.
+                error = getattr(process, "stderr_tail", "")
                 raise PolytokenSupervisorError(
                     f"resumed session {session.session_id} process exited "
                     f"with code {returncode} before appearing in the registry"
+                    + (f": {error}" if error else "")
                 )
             if asyncio.get_running_loop().time() >= deadline:
                 try:
                     process.terminate()
                 except ProcessLookupError:
                     returncode = await process.wait()
+                    error = getattr(process, "stderr_tail", "")
                     raise PolytokenSupervisorError(
                         f"resumed session {session.session_id} process exited "
                         f"with code {returncode} before appearing in the registry"
+                        + (f": {error}" if error else "")
                     ) from None
                 await process.wait()
                 raise PolytokenSupervisorError(

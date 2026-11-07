@@ -514,162 +514,162 @@ async def serve(secrets: Secrets, *, host: str = "127.0.0.1", port: int = 8787) 
             "expected 'claude' or 'polytoken'"
         )
 
-    conn = await state.open_db()
-    # Best-effort tee of approval decisions into Weft's calibration dial.
-    # Returns None (tee disabled) if Weft isn't configured on this machine.
-    weft_client = weft.WeftCalibrationClient.from_env_or_config()
-    approval_router = ApprovalRouter(None, conn, weft_client=weft_client)
-    task_registry = TaskRegistry(
-        conn,
-        None,
-        zellij,
-        approval_router,
-        backend=backend,
-    )
-    if backend_name == "polytoken":
-        backend.bind_session_updates(task_registry.update_backend_session)
-    await task_registry.load_from_db(reconcile_with_zellij=True)
-
-    # Dispatcher closures call into approval_router/task_registry; both are
-    # available now. The Bot is constructed after these closures because Bot's
-    # constructor wires the callbacks up to discord.py event handlers.
-    _dispatch_message = make_message_dispatcher(approval_router, task_registry, listener)
-
-    bot_holder: dict[str, Bot] = {}
-
-    async def _on_reaction_dispatch(payload: discord.RawReactionActionEvent) -> None:
-        """Dispatch raw reaction events to approval and TUI resolvers."""
-        bot_self = bot_holder.get("bot")
-        client_user = bot_self.client.user if bot_self and bot_self.client else None
-        user_is_self_bot = bool(client_user and payload.user_id == client_user.id)
-        if await approval_router.resolve_plan_by_reaction(
-            payload.message_id, str(payload.emoji), user_is_self_bot
-        ):
-            return
-        if await approval_router.resolve_by_reaction(payload.message_id, str(payload.emoji), user_is_self_bot):
-            return
-        await approval_router.resolve_tui_by_reaction(payload.message_id, str(payload.emoji), user_is_self_bot)
-
-    bot = Bot(
-        secrets.bot_token,
-        secrets.channel_id,
-        on_message=_dispatch_message,
-        on_reaction=_on_reaction_dispatch,
-        authorizer=authorizer,
-    )
-    bot_holder["bot"] = bot
-
-    approval_router.bind_bot(bot)
-    task_registry.bind_bot(bot)
-    registry = ThreadRegistry(bot, conn)
-    app = await build_app(bot)
-    app[THREADS_KEY] = registry
-    app[LISTENER_KEY] = listener
-    app[ASK_LOCKS_KEY] = AskLockMap()
-    app[TASK_REGISTRY_KEY] = task_registry
-    app[ZELLIJ_KEY] = zellij
-    app[APPROVAL_ROUTER_KEY] = approval_router
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, host, port)
-    await site.start()
-    await bot.start()
-    logger.info("listening on http://%s:%d", host, port)
-
-    # Build and sync the slash command tree
-    from bridge.commands import build_tree
-    from bridge.projects import load_projects_from_env
-
-    projects = load_projects_from_env()
-    tree = build_tree(bot, task_registry, projects)
-    # Wait for bot to be ready before syncing commands
-    while not bot.is_ready:
-        await asyncio.sleep(0.1)
-    # Bot is ready — drain any reconciliation notices staged by load_from_db.
-    await task_registry.flush_startup_notices()
-    task_registry.start_backend_event_consumers()
-    guild_id = bot.channel.guild.id  # type: ignore[union-attr]
-    guild = discord.Object(id=guild_id)
-    tree.copy_global_to(guild=guild)  # registers globally to this guild for instant sync
-    # Slash-command sync hits the Discord HTTP API and can transiently 503
-    # during incidents; bounded retry so a single 503 doesn't crash startup.
-    sync_attempts = 0
-    while True:
-        try:
-            synced = await tree.sync(guild=guild)
-            break
-        except discord.DiscordServerError as e:
-            sync_attempts += 1
-            if sync_attempts >= 4:
-                logger.warning(
-                    "slash command sync failed after %d attempts (%s); "
-                    "continuing without resync",
-                    sync_attempts, e,
-                )
-                synced = []
-                break
-            backoff = 0.5 * (2 ** (sync_attempts - 1))
-            logger.warning(
-                "slash command sync got %s; retrying in %.1fs (attempt %d/4)",
-                e, backoff, sync_attempts,
-            )
-            await asyncio.sleep(backoff)
-    logger.info("synced %d slash commands to guild %d", len(synced), guild_id)
-
-    # Sweep stale attachments at startup, then schedule hourly background
-    # sweep. TTL is `BRIDGE_ATTACHMENT_TTL_SECS` env var (default 7 days).
-    tasks_module.sweep_old_attachments()
-
-    async def _attachment_sweep_loop() -> None:
-        while True:
-            try:
-                await asyncio.sleep(3600)
-                tasks_module.sweep_old_attachments()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("attachment sweep failed")
-
-    sweep_task = asyncio.create_task(
-        _attachment_sweep_loop(), name="attachment-sweep"
-    )
-
-    # Liveness watchdog: periodically reconcile running tasks against their
-    # panes (catch a Claude that died without a SessionEnd hook) and flag
-    # sessions that have gone silent mid-turn (e.g. an AskUserQuestion submit
-    # that never registered). Intervals/threshold overridable via env.
-    _watchdog_interval = int(os.environ.get("BRIDGE_WATCHDOG_INTERVAL_SECS", "30"))
-    _hang_after = int(os.environ.get("BRIDGE_HANG_NOTICE_SECS", "180"))
-
-    async def _watchdog_loop() -> None:
-        while True:
-            try:
-                await asyncio.sleep(_watchdog_interval)
-                await task_registry.sweep_liveness(hang_after_secs=_hang_after)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.exception("liveness watchdog pass failed")
-
-    watchdog_task = asyncio.create_task(_watchdog_loop(), name="liveness-watchdog")
-
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop.set)
-
-    try:
-        await stop.wait()
-    finally:
-        sweep_task.cancel()
-        watchdog_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await sweep_task
-        with contextlib.suppress(asyncio.CancelledError):
-            await watchdog_task
-        await task_registry.shutdown_backend_event_consumers()
-        await bot.close()
+    async with contextlib.AsyncExitStack() as cleanup:
         if backend is not None:
-            await backend.close()
-        await runner.cleanup()
-        await state.close_db(conn)
+            cleanup.push_async_callback(backend.close)
+        conn = await state.open_db()
+        cleanup.push_async_callback(state.close_db, conn)
+        # Best-effort tee of approval decisions into Weft's calibration dial.
+        # Returns None (tee disabled) if Weft isn't configured on this machine.
+        weft_client = weft.WeftCalibrationClient.from_env_or_config()
+        approval_router = ApprovalRouter(None, conn, weft_client=weft_client)
+        task_registry = TaskRegistry(
+            conn,
+            None,
+            zellij,
+            approval_router,
+            backend=backend,
+        )
+        if backend_name == "polytoken":
+            backend.bind_session_updates(task_registry.update_backend_session)
+        await task_registry.load_from_db(reconcile_with_zellij=True)
+
+        # Dispatcher closures call into approval_router/task_registry; both are
+        # available now. The Bot is constructed after these closures because Bot's
+        # constructor wires the callbacks up to discord.py event handlers.
+        _dispatch_message = make_message_dispatcher(approval_router, task_registry, listener)
+
+        bot_holder: dict[str, Bot] = {}
+
+        async def _on_reaction_dispatch(payload: discord.RawReactionActionEvent) -> None:
+            """Dispatch raw reaction events to approval and TUI resolvers."""
+            bot_self = bot_holder.get("bot")
+            client_user = bot_self.client.user if bot_self and bot_self.client else None
+            user_is_self_bot = bool(client_user and payload.user_id == client_user.id)
+            if await approval_router.resolve_plan_by_reaction(
+                payload.message_id, str(payload.emoji), user_is_self_bot
+            ):
+                return
+            if await approval_router.resolve_by_reaction(payload.message_id, str(payload.emoji), user_is_self_bot):
+                return
+            await approval_router.resolve_tui_by_reaction(payload.message_id, str(payload.emoji), user_is_self_bot)
+
+        bot = Bot(
+            secrets.bot_token,
+            secrets.channel_id,
+            on_message=_dispatch_message,
+            on_reaction=_on_reaction_dispatch,
+            authorizer=authorizer,
+        )
+        bot_holder["bot"] = bot
+        cleanup.push_async_callback(bot.close)
+
+        approval_router.bind_bot(bot)
+        task_registry.bind_bot(bot)
+        registry = ThreadRegistry(bot, conn)
+        app = await build_app(bot)
+        app[THREADS_KEY] = registry
+        app[LISTENER_KEY] = listener
+        app[ASK_LOCKS_KEY] = AskLockMap()
+        app[TASK_REGISTRY_KEY] = task_registry
+        app[ZELLIJ_KEY] = zellij
+        app[APPROVAL_ROUTER_KEY] = approval_router
+        runner = web.AppRunner(app)
+        cleanup.push_async_callback(runner.cleanup)
+        cleanup.push_async_callback(task_registry.shutdown_backend_event_consumers)
+        await runner.setup()
+        site = web.TCPSite(runner, host, port)
+        await site.start()
+        await bot.start()
+        logger.info("listening on http://%s:%d", host, port)
+
+        # Build and sync the slash command tree
+        from bridge.commands import build_tree
+        from bridge.projects import load_projects_from_env
+
+        projects = load_projects_from_env()
+        tree = build_tree(bot, task_registry, projects)
+        # Wait for bot to be ready before syncing commands
+        await bot.wait_until_ready()
+        # Bot is ready — drain any reconciliation notices staged by load_from_db.
+        await task_registry.flush_startup_notices()
+        task_registry.start_backend_event_consumers()
+        guild_id = bot.channel.guild.id  # type: ignore[union-attr]
+        guild = discord.Object(id=guild_id)
+        tree.copy_global_to(guild=guild)  # registers globally to this guild for instant sync
+        # Slash-command sync hits the Discord HTTP API and can transiently 503
+        # during incidents; bounded retry so a single 503 doesn't crash startup.
+        sync_attempts = 0
+        while True:
+            try:
+                synced = await tree.sync(guild=guild)
+                break
+            except discord.DiscordServerError as e:
+                sync_attempts += 1
+                if sync_attempts >= 4:
+                    logger.warning(
+                        "slash command sync failed after %d attempts (%s); "
+                        "continuing without resync",
+                        sync_attempts, e,
+                    )
+                    synced = []
+                    break
+                backoff = 0.5 * (2 ** (sync_attempts - 1))
+                logger.warning(
+                    "slash command sync got %s; retrying in %.1fs (attempt %d/4)",
+                    e, backoff, sync_attempts,
+                )
+                await asyncio.sleep(backoff)
+        logger.info("synced %d slash commands to guild %d", len(synced), guild_id)
+
+        # Sweep stale attachments at startup, then schedule hourly background
+        # sweep. TTL is `BRIDGE_ATTACHMENT_TTL_SECS` env var (default 7 days).
+        tasks_module.sweep_old_attachments()
+
+        async def _attachment_sweep_loop() -> None:
+            while True:
+                try:
+                    await asyncio.sleep(3600)
+                    tasks_module.sweep_old_attachments()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("attachment sweep failed")
+
+        sweep_task = asyncio.create_task(
+            _attachment_sweep_loop(), name="attachment-sweep"
+        )
+
+        # Liveness watchdog: periodically reconcile running tasks against their
+        # panes (catch a Claude that died without a SessionEnd hook) and flag
+        # sessions that have gone silent mid-turn (e.g. an AskUserQuestion submit
+        # that never registered). Intervals/threshold overridable via env.
+        _watchdog_interval = int(os.environ.get("BRIDGE_WATCHDOG_INTERVAL_SECS", "30"))
+        _hang_after = int(os.environ.get("BRIDGE_HANG_NOTICE_SECS", "180"))
+
+        async def _watchdog_loop() -> None:
+            while True:
+                try:
+                    await asyncio.sleep(_watchdog_interval)
+                    await task_registry.sweep_liveness(hang_after_secs=_hang_after)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("liveness watchdog pass failed")
+
+        watchdog_task = asyncio.create_task(_watchdog_loop(), name="liveness-watchdog")
+
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, stop.set)
+
+        try:
+            await stop.wait()
+        finally:
+            sweep_task.cancel()
+            watchdog_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await sweep_task
+            with contextlib.suppress(asyncio.CancelledError):
+                await watchdog_task
